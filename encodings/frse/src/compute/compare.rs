@@ -26,7 +26,7 @@ impl CompareKernel for Frse {
         let Some(constant) = rhs.as_constant() else {
             return Ok(None);
         };
-        let Some(needle) = scalar_bytes(&constant) else {
+        let Some(needle) = scalar_bytes(constant) else {
             return Ok(None);
         };
 

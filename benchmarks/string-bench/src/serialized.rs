@@ -48,6 +48,7 @@ use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::SchemeId;
 use vortex_btrblocks::schemes::integer::DeltaScheme;
 use vortex_btrblocks::schemes::string::FSSTScheme;
+use vortex_btrblocks::schemes::string::FrseScheme;
 use vortex_btrblocks::schemes::string::NullDominatedSparseScheme;
 use vortex_btrblocks::schemes::string::OnPairScheme;
 use vortex_btrblocks::schemes::string::StringDictScheme;
@@ -69,6 +70,7 @@ fn default_string_scheme_ids() -> Vec<SchemeId> {
         StringDictScheme.id(),
         FSSTScheme.id(),
         OnPairScheme::default().id(),
+        FrseScheme::DEFAULT.id(),
         NullDominatedSparseScheme.id(),
     ]
 }
@@ -83,6 +85,7 @@ impl Candidate {
         match self {
             Self::OnPair(config) => Box::leak(Box::new(OnPairScheme::new(config.max_dict_bits))),
             Self::Fsst => &FSSTScheme,
+            Self::Frse => &FrseScheme::DEFAULT,
         }
     }
 }
@@ -384,7 +387,7 @@ mod tests {
     use vortex::VortexSessionDefault;
     use vortex::array::Canonical;
     use vortex::array::VortexSessionExecute;
-    use vortex::editions::CORE_2026_08_3;
+    use vortex::editions::CORE_2026_08_4;
     use vortex::editions::EditionSessionExt;
     use vortex::io::runtime::BlockingRuntime;
     use vortex::io::runtime::current::CurrentThreadRuntime;
@@ -445,12 +448,13 @@ mod tests {
         let (column, expected_uncompressed_bytes) = crate::repeated_fixture();
         let runtime = CurrentThreadRuntime::new();
         let session = VortexSession::default().with_handle(runtime.handle());
-        session.enable_edition(CORE_2026_08_3)?;
+        session.enable_edition(CORE_2026_08_4)?;
 
         for (candidate, expected_label) in [
             (Candidate::on_pair(12)?, "onpair-12"),
             (Candidate::on_pair(16)?, "onpair-16"),
             (Candidate::Fsst, "fsst"),
+            (Candidate::Frse, "frse"),
         ] {
             let result = runtime.block_on(bench_serialized_with_session(
                 &session, &column, 1, 0, true, &candidate,

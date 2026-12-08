@@ -31,6 +31,7 @@ vortex-arrow = { workspace = true }
 vortex-bench = { workspace = true }
 vortex-btrblocks = { workspace = true }
 vortex-cloud = { workspace = true, features = ["hf"] }
+vortex-frse = { workspace = true }
 vortex-fsst = { workspace = true }
 vortex-onpair = { workspace = true }
 

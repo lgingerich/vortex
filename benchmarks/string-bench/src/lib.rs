@@ -58,6 +58,7 @@ use vortex_bench::idempotent_async;
 use vortex_bench::utils::parquet::parquet_writer_properties;
 use vortex_bench::utils::parquet::remove_stale_parquet;
 use vortex_cloud::hf::make_hf_store_from_url;
+use vortex_frse::Frse;
 use vortex_fsst::FSST;
 use vortex_onpair::Config;
 use vortex_onpair::DEFAULT_CONFIG;
@@ -103,6 +104,9 @@ pub enum StringEncoder {
     /// The FSST encoder.
     #[value(name = "fsst")]
     Fsst,
+    /// The FRSE encoder.
+    #[value(name = "frse")]
+    Frse,
 }
 
 impl StringEncoder {
@@ -111,6 +115,7 @@ impl StringEncoder {
         match self {
             Self::OnPair => "onpair",
             Self::Fsst => "fsst",
+            Self::Frse => "frse",
         }
     }
 
@@ -120,6 +125,7 @@ impl StringEncoder {
         match self {
             Self::OnPair => array.as_opt::<OnPair>().is_some(),
             Self::Fsst => array.as_opt::<FSST>().is_some(),
+            Self::Frse => array.as_opt::<Frse>().is_some(),
         }
     }
 }
@@ -138,6 +144,8 @@ pub enum Candidate {
     OnPair(Config),
     /// FSST (no configuration).
     Fsst,
+    /// FRSE (adaptive per-block configuration).
+    Frse,
 }
 
 impl Candidate {
@@ -161,6 +169,7 @@ impl Candidate {
         match self {
             Self::OnPair(_) => StringEncoder::OnPair,
             Self::Fsst => StringEncoder::Fsst,
+            Self::Frse => StringEncoder::Frse,
         }
     }
 
@@ -172,6 +181,7 @@ impl Candidate {
         match self {
             Self::OnPair(config) => onpair_label(config),
             Self::Fsst => StringEncoder::Fsst.label().to_string(),
+            Self::Frse => StringEncoder::Frse.label().to_string(),
         }
     }
 }

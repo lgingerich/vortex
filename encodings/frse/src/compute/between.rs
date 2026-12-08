@@ -32,7 +32,7 @@ impl BetweenKernel for Frse {
             return Ok(None);
         };
         let (Some(lower_bytes), Some(upper_bytes)) =
-            (scalar_bytes(&lower_const), scalar_bytes(&upper_const))
+            (scalar_bytes(lower_const), scalar_bytes(upper_const))
         else {
             return Ok(None);
         };

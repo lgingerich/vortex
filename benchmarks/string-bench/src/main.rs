@@ -121,6 +121,7 @@ struct Args {
     #[arg(long, value_delimiter = ',', default_values_t = vec![
         StringEncoder::OnPair,
         StringEncoder::Fsst,
+        StringEncoder::Frse,
     ])]
     encoders: Vec<StringEncoder>,
     /// Output format: `table` for humans, `gh-json` for machine-readable JSONL.
@@ -189,6 +190,9 @@ async fn run(args: Args) -> Result<()> {
     }
     if args.encoders.contains(&StringEncoder::Fsst) {
         candidates.push(Candidate::Fsst);
+    }
+    if args.encoders.contains(&StringEncoder::Frse) {
+        candidates.push(Candidate::Frse);
     }
 
     let filter = args.columns.as_deref().map(Regex::new).transpose()?;

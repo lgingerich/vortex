@@ -176,7 +176,7 @@ fn test_serde_roundtrip_unsliced_and_sliced() -> VortexResult<()> {
     assert_arrays_eq!(decoded, input, &mut ctx);
 
     let sliced_input = input.slice(1..6)?;
-    let sliced_encoded = encoded.slice(1..6)?.optimize_ctx(&mut ctx)?;
+    let sliced_encoded = encoded.slice(1..6)?.optimize_ctx(&ctx)?;
     assert!(sliced_encoded.is::<Frse>());
     let sliced_decoded = roundtrip_serde(&sliced_encoded)?;
     assert!(sliced_decoded.is::<Frse>());

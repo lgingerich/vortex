@@ -20,6 +20,8 @@ use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::VarBinViewArray;
 use vortex_bench::Format;
 use vortex_bench::measurements::CustomUnitMeasurement;
+use vortex_frse::CodecConfig;
+use vortex_frse::frse_compress;
 use vortex_fsst::fsst_compress;
 use vortex_fsst::fsst_train_compressor;
 use vortex_onpair::onpair_compress;
@@ -42,6 +44,7 @@ impl Candidate {
                 let compressor = fsst_train_compressor(array, ctx)?;
                 Ok(fsst_compress(array, &compressor, ctx)?.into_array())
             }
+            Self::Frse => Ok(frse_compress(array, CodecConfig::default(), ctx)?),
         }
     }
 }
@@ -198,6 +201,7 @@ mod tests {
             (Candidate::on_pair(12)?, "onpair-12"),
             (Candidate::on_pair(16)?, "onpair-16"),
             (Candidate::Fsst, "fsst"),
+            (Candidate::Frse, "frse"),
         ] {
             let result = bench_column(&column, 1, 0, &candidate, true)?;
 

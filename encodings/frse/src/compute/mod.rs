@@ -43,7 +43,7 @@ pub(crate) fn bitmap_to_bit_buffer(array: ArrayView<'_, Frse>, words: &[u64]) ->
     if array.is_empty() {
         return BitBuffer::empty();
     }
-    let mut bytes = Vec::with_capacity(words.len() * size_of::<u64>());
+    let mut bytes = Vec::with_capacity(size_of_val(words));
     for &word in words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }

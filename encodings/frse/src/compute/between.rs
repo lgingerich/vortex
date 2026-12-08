@@ -16,8 +16,10 @@ use vortex_functions::between::BetweenOptions;
 use vortex_functions::between::StrictComparison;
 
 use crate::Frse;
+use crate::compute::BlockSelectionMask;
 use crate::compute::bitmap_to_bit_buffer;
 use crate::compute::scalar_bytes;
+use crate::compute::selection_mask_for_block;
 
 impl BetweenKernel for Frse {
     fn between(
@@ -25,7 +27,7 @@ impl BetweenKernel for Frse {
         lower: &ArrayRef,
         upper: &ArrayRef,
         options: &BetweenOptions,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let (Some(lower_const), Some(upper_const)) = (lower.as_constant(), upper.as_constant())
         else {
@@ -42,8 +44,18 @@ impl BetweenKernel for Frse {
             .union_nullability(lower_const.dtype().nullability())
             .union_nullability(upper_const.dtype().nullability());
         if array.is_empty() {
-            return Ok(Some(BoolArray::new(BitBuffer::empty(), validity).into_array()));
+            return Ok(Some(
+                BoolArray::new(BitBuffer::empty(), validity).into_array(),
+            ));
         }
+
+        let sel_mask = selection_mask_for_block(array, ctx);
+        if matches!(sel_mask, BlockSelectionMask::AllFalse) {
+            return Ok(Some(
+                BoolArray::new(BitBuffer::new_unset(array.len()), validity).into_array(),
+            ));
+        }
+        let sel_words = sel_mask.as_words();
 
         let lower_bound = match options.lower_strict {
             StrictComparison::Strict => Bound::Excluded(lower_bytes.as_slice()),
@@ -61,6 +73,7 @@ impl BetweenKernel for Frse {
             let mut words = Vec::new();
             block
                 .filter()
+                .with_optional_selection_mask(sel_words)
                 .between(lower_bound, upper_bound, &mut words)
                 .map_err(|e| vortex_err!("FRSE between filter failed: {e}"))?;
             bitmap_to_bit_buffer(array, words)

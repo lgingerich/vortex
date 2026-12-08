@@ -13,14 +13,16 @@ use vortex_functions::like::LikeKernel;
 use vortex_functions::like::LikeOptions;
 
 use crate::Frse;
+use crate::compute::BlockSelectionMask;
 use crate::compute::bitmap_to_bit_buffer;
+use crate::compute::selection_mask_for_block;
 
 impl LikeKernel for Frse {
     fn like(
         array: ArrayView<'_, Self>,
         pattern: &ArrayRef,
         options: LikeOptions,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let Some(pattern_scalar) = pattern.as_constant() else {
             return Ok(None);
@@ -40,8 +42,18 @@ impl LikeKernel for Frse {
             .validity()?
             .union_nullability(pattern_scalar.dtype().nullability());
         if array.is_empty() {
-            return Ok(Some(BoolArray::new(BitBuffer::empty(), validity).into_array()));
+            return Ok(Some(
+                BoolArray::new(BitBuffer::empty(), validity).into_array(),
+            ));
         }
+
+        let sel_mask = selection_mask_for_block(array, ctx);
+        if matches!(sel_mask, BlockSelectionMask::AllFalse) {
+            return Ok(Some(
+                BoolArray::new(BitBuffer::new_unset(array.len()), validity).into_array(),
+            ));
+        }
+        let sel_words = sel_mask.as_words();
 
         let matches = match parsed {
             Pattern::Any => BitBuffer::new_set(array.len()),
@@ -68,6 +80,7 @@ impl LikeKernel for Frse {
                         let mut words = Vec::new();
                         block
                             .filter()
+                            .with_optional_selection_mask(sel_words)
                             .eq(&literal, &mut words)
                             .map_err(|e| vortex_err!("FRSE like eq filter failed: {e}"))?;
                         bitmap_to_bit_buffer(array, words)
@@ -77,6 +90,7 @@ impl LikeKernel for Frse {
                     let mut words = Vec::new();
                     block
                         .filter()
+                        .with_optional_selection_mask(sel_words)
                         .ignore_ascii_case()
                         .eq(&literal, &mut words)
                         .map_err(|e| vortex_err!("FRSE like eq filter failed: {e}"))?;
@@ -106,6 +120,7 @@ impl LikeKernel for Frse {
                         let mut words = Vec::new();
                         block
                             .filter()
+                            .with_optional_selection_mask(sel_words)
                             .starts_with(&literal, &mut words)
                             .map_err(|e| vortex_err!("FRSE like starts_with filter failed: {e}"))?;
                         bitmap_to_bit_buffer(array, words)
@@ -115,6 +130,7 @@ impl LikeKernel for Frse {
                     let mut words = Vec::new();
                     block
                         .filter()
+                        .with_optional_selection_mask(sel_words)
                         .ignore_ascii_case()
                         .starts_with(&literal, &mut words)
                         .map_err(|e| vortex_err!("FRSE like starts_with filter failed: {e}"))?;
@@ -124,13 +140,11 @@ impl LikeKernel for Frse {
             Pattern::EndsWith(literal) => {
                 let block = array.data().block()?;
                 let mut words = Vec::new();
+                let filter = block.filter().with_optional_selection_mask(sel_words);
                 let res = if options.case_insensitive {
-                    block
-                        .filter()
-                        .ignore_ascii_case()
-                        .ends_with(&literal, &mut words)
+                    filter.ignore_ascii_case().ends_with(&literal, &mut words)
                 } else {
-                    block.filter().ends_with(&literal, &mut words)
+                    filter.ends_with(&literal, &mut words)
                 };
                 res.map_err(|e| vortex_err!("FRSE like ends_with filter failed: {e}"))?;
                 bitmap_to_bit_buffer(array, words)
@@ -158,6 +172,7 @@ impl LikeKernel for Frse {
                         let mut words = Vec::new();
                         block
                             .filter()
+                            .with_optional_selection_mask(sel_words)
                             .contains(&literal, &mut words)
                             .map_err(|e| vortex_err!("FRSE like contains filter failed: {e}"))?;
                         bitmap_to_bit_buffer(array, words)
@@ -167,6 +182,7 @@ impl LikeKernel for Frse {
                     let mut words = Vec::new();
                     block
                         .filter()
+                        .with_optional_selection_mask(sel_words)
                         .ignore_ascii_case()
                         .contains(&literal, &mut words)
                         .map_err(|e| vortex_err!("FRSE like contains filter failed: {e}"))?;
@@ -199,9 +215,10 @@ impl Pattern {
     fn is_ascii(&self) -> bool {
         match self {
             Self::Any => true,
-            Self::Equals(lit) | Self::StartsWith(lit) | Self::EndsWith(lit) | Self::Contains(lit) => {
-                lit.is_ascii()
-            }
+            Self::Equals(lit)
+            | Self::StartsWith(lit)
+            | Self::EndsWith(lit)
+            | Self::Contains(lit) => lit.is_ascii(),
         }
     }
 

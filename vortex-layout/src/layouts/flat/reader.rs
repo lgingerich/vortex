@@ -16,11 +16,17 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::not::Not;
 use vortex_array::serde::SerializedArray;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
+use vortex_functions::between::Between;
+use vortex_functions::like::Like;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -155,6 +161,7 @@ impl LayoutReader for FlatReader {
             //  to evaluating the expression.
             let mut array = array.clone().await?;
             let mask = mask.await?;
+            let supports_selection_mask = array.supports_selection_mask();
 
             // Slice the array based on the row mask.
             if row_range.start > 0 || row_range.end < array.len() {
@@ -162,7 +169,22 @@ impl LayoutReader for FlatReader {
             }
 
             let mask_density = mask.density();
-            let array_mask = if mask_density < EXPR_EVAL_THRESHOLD {
+            let array_mask = if supports_selection_mask
+                && !mask.all_true()
+                && (mask_density >= EXPR_EVAL_THRESHOLD || supports_selection_mask_expr(&expr))
+            {
+                if mask.all_false() {
+                    return Ok(mask);
+                }
+                let array = array.apply_bound(&expr)?;
+                let mut ctx = inner
+                    .session
+                    .create_execution_ctx()
+                    .with_selection_mask(mask.clone());
+                let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
+
+                mask.bitand(&array_mask)
+            } else if mask_density < EXPR_EVAL_THRESHOLD {
                 // We have the choice to apply the filter or the expression first, we apply the
                 // expression first so that it can try pushing down itself and then the filter
                 // after this.
@@ -241,6 +263,37 @@ impl LayoutReader for FlatReader {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+fn is_root_or_literal(expr: &BoundExpression) -> bool {
+    match expr {
+        BoundExpression::Root { .. } => true,
+        BoundExpression::Scalar { scalar_fn, .. } => scalar_fn.is::<Literal>(),
+    }
+}
+
+fn supports_selection_mask_expr(expr: &BoundExpression) -> bool {
+    match expr {
+        BoundExpression::Root { .. } => true,
+        BoundExpression::Scalar {
+            scalar_fn,
+            children,
+            ..
+        } => {
+            if scalar_fn.is::<Literal>() {
+                true
+            } else if scalar_fn.is::<Compare>()
+                || scalar_fn.is::<Like>()
+                || scalar_fn.is::<Between>()
+            {
+                children.iter().all(is_root_or_literal)
+            } else if scalar_fn.is::<Boolean>() || scalar_fn.is::<Not>() {
+                children.iter().all(supports_selection_mask_expr)
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -386,6 +439,97 @@ mod test {
 
             let expected = PrimitiveArray::new(buffer![3i32, 4], Validity::AllValid).into_array();
             assert_arrays_eq!(result, expected, &mut ctx);
+        })
+    }
+
+    #[test]
+    fn flat_filter_evaluation_frse_selection_mask() -> VortexResult<()> {
+        use vortex_array::arrays::VarBinArray;
+        use vortex_array::dtype::DType;
+        use vortex_array::dtype::Nullability;
+        use vortex_expr::and;
+        use vortex_expr::not_eq;
+        use vortex_frse::CodecConfig;
+        use vortex_frse::frse_compress;
+        use vortex_functions::like::Like;
+        use vortex_functions::like::LikeOptions;
+        use vortex_mask::Mask;
+
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            vortex_frse::initialize(&session);
+            let mut ctx = session.create_execution_ctx();
+
+            let n = 200usize;
+            let strings: Vec<Option<String>> = (0..n)
+                .map(|i| {
+                    if i % 13 == 0 {
+                        None
+                    } else if i % 4 == 0 {
+                        Some(format!("https://example.com/google/page/{i:04}"))
+                    } else {
+                        Some(format!("https://example.com/other/page/{i:04}"))
+                    }
+                })
+                .collect();
+            let raw = VarBinArray::from_iter(
+                strings.iter().map(|s| s.as_deref()),
+                DType::Utf8(Nullability::Nullable),
+            )
+            .into_array();
+            let frse = frse_compress(&raw, CodecConfig::default(), &mut ctx)?;
+
+            let write_flat = |arr: vortex_array::ArrayRef| {
+                let session = session.clone();
+                async move {
+                    let array_ctx = ArrayContext::empty();
+                    let segments = Arc::new(TestSegments::default());
+                    let (ptr, eof) = SequenceId::root().split();
+                    let layout = FlatLayoutStrategy::default()
+                        .write_stream(
+                            array_ctx.into(),
+                            Arc::<TestSegments>::clone(&segments),
+                            arr.to_array_stream().sequenced(ptr),
+                            eof,
+                            &session,
+                        )
+                        .await?;
+                    layout.new_reader("col".into(), segments, &session, &Default::default())
+                }
+            };
+
+            let frse_reader = write_flat(frse).await?;
+            let raw_reader = write_flat(raw).await?;
+
+            let like_expr = vortex_expr::ScalarFnExprExt::new_expr(
+                &Like,
+                LikeOptions::default(),
+                [root(), lit("%google%")],
+            );
+            let expr = and(
+                like_expr,
+                not_eq(root(), lit("https://example.com/google/page/0000")),
+            )
+            .bind(frse_reader.dtype())?;
+
+            for range in [0u64..n as u64, 17u64..183u64] {
+                let len = usize::try_from(range.end - range.start).unwrap();
+                for mask in [
+                    Mask::from_iter((0..len).map(|i| i % 20 == 0)), // sparse (< 0.2)
+                    Mask::from_iter((0..len).map(|i| i % 2 == 0)),  // dense (>= 0.2)
+                    Mask::new_false(len),
+                    Mask::new_true(len),
+                ] {
+                    let actual = frse_reader
+                        .filter_evaluation(&range, &expr, MaskFuture::ready(mask.clone()))?
+                        .await?;
+                    let expected = raw_reader
+                        .filter_evaluation(&range, &expr, MaskFuture::ready(mask))?
+                        .await?;
+                    assert_eq!(actual, expected);
+                }
+            }
+            Ok(())
         })
     }
 }

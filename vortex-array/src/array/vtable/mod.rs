@@ -79,6 +79,12 @@ pub trait VTable: 'static + Clone + Sized + Send + Sync + Debug {
     /// Returns the ID of the array.
     fn id(&self) -> ArrayId;
 
+    /// Whether this encoding's filter kernels consume [`ExecutionCtx::selection_mask`] directly
+    /// in the compressed domain.
+    fn supports_selection_mask(&self) -> bool {
+        false
+    }
+
     /// Validates that externally supplied logical metadata matches the array data.
     ///
     /// This is called by [`Array::try_from_parts`](crate::Array::try_from_parts) before the array

@@ -334,6 +334,10 @@ impl VTable for Frse {
         *ID
     }
 
+    fn supports_selection_mask(&self) -> bool {
+        true
+    }
+
     fn validate(
         &self,
         data: &Self::TypedArrayData,

@@ -45,6 +45,7 @@ use vortex_functions::builtins::ArrayFunctions;
 use vortex_functions::byte_length::ByteLength;
 use vortex_functions::like::Like;
 use vortex_functions::like::LikeOptions;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
@@ -220,7 +221,13 @@ fn test_compare_pushdown_unsliced_and_sliced(#[case] op: CompareOperator) -> Vor
     let input = sample_nullable().into_array();
     let encoded = compress_frse(&input, &mut ctx)?.into_array();
 
-    for needle in ["", "DE", "US", "ZZZ", "https://shop.example.com/CHECKOUT/pay"] {
+    for needle in [
+        "",
+        "DE",
+        "US",
+        "ZZZ",
+        "https://shop.example.com/CHECKOUT/pay",
+    ] {
         let rhs = ConstantArray::new(needle, input.len()).into_array();
         let actual = encoded.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
         let expected = input.compare(rhs, op, CompareMode::TOTAL_ORDER)?;
@@ -319,9 +326,7 @@ fn test_byte_length_uncompressed_size_and_min_max() -> VortexResult<()> {
 
     // ByteLength
     let byte_len = |arr: &ArrayRef| -> VortexResult<ArrayRef> {
-        Ok(
-            ScalarFnArray::try_new(ByteLength.bind(EmptyOptions), vec![arr.clone()])?.into_array(),
-        )
+        Ok(ScalarFnArray::try_new(ByteLength.bind(EmptyOptions), vec![arr.clone()])?.into_array())
     };
     assert_arrays_eq!(byte_len(&encoded)?, byte_len(&input)?, &mut ctx);
     assert_arrays_eq!(
@@ -331,7 +336,10 @@ fn test_byte_length_uncompressed_size_and_min_max() -> VortexResult<()> {
     );
 
     // UncompressedSizeInBytes
-    let canonical = input.clone().execute::<VarBinViewArray>(&mut ctx)?.into_array();
+    let canonical = input
+        .clone()
+        .execute::<VarBinViewArray>(&mut ctx)?
+        .into_array();
     assert_eq!(
         uncompressed_size_in_bytes(&encoded, &mut ctx)?,
         uncompressed_size_in_bytes(&canonical, &mut ctx)?
@@ -362,5 +370,193 @@ fn test_conformance_suites() -> VortexResult<()> {
         test_take_conformance(&encoded, &mut ctx);
         test_cast_conformance(&encoded, &mut ctx);
     }
+    Ok(())
+}
+
+fn sample_whole_dict_nullable(n: usize) -> VarBinArray {
+    let vals = [
+        Some("https://shop.example.com/google/cart"),
+        None,
+        Some("https://shop.example.com/checkout/pay"),
+        Some("https://docs.example.com/Google/guide"),
+        Some("ftp://files.example.com/archive"),
+    ];
+    VarBinArray::from_iter(
+        (0..n).map(|i| vals[i % vals.len()]),
+        DType::Utf8(Nullability::Nullable),
+    )
+}
+
+fn sample_framed_nullable(n: usize) -> VarBinArray {
+    let values: Vec<Option<String>> = (0..n)
+        .map(|i| {
+            if i % 11 == 0 {
+                None
+            } else if i % 7 == 0 {
+                Some(format!(
+                    "https://search.example.com/google/item/{i:05}/page?q=abc{i}"
+                ))
+            } else if i % 5 == 0 {
+                Some(format!(
+                    "https://shop.example.com/GOOGLE/product/{i:05}/details"
+                ))
+            } else {
+                Some(format!(
+                    "https://cdn.example.com/assets/v2/file_{i:05}.bundle.js"
+                ))
+            }
+        })
+        .collect();
+    VarBinArray::from_iter(
+        values.iter().map(|v| v.as_deref()),
+        DType::Utf8(Nullability::Nullable),
+    )
+}
+
+fn eval_mask_with_selection(
+    expr_arr: ArrayRef,
+    sel_mask: &Mask,
+    apply_ctx_mask: bool,
+) -> VortexResult<Mask> {
+    let mut ctx = SESSION.create_execution_ctx();
+    if apply_ctx_mask {
+        ctx = ctx.with_selection_mask(sel_mask.clone());
+    }
+    let out = expr_arr.fill_null(false)?.execute::<Mask>(&mut ctx)?;
+    Ok(sel_mask & &out)
+}
+
+#[test]
+fn test_selection_mask_pushdown_like_compare_between() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let n = 197; // non-word-aligned length (> 3 u64 words)
+    let datasets = [
+        sample_whole_dict_nullable(n).into_array(),
+        sample_framed_nullable(n).into_array(),
+    ];
+
+    // Slice ranges covering unsliced, non-word-aligned start, and straddling word boundaries.
+    let slices: &[Option<std::ops::Range<usize>>] = &[None, Some(5..140), Some(63..195)];
+
+    for input in datasets {
+        let encoded = compress_frse(&input, &mut ctx)?.into_array();
+        assert!(encoded.supports_selection_mask());
+
+        for slice in slices {
+            let (in_arr, enc_arr) = match slice {
+                Some(r) => (input.slice(r.clone())?, encoded.slice(r.clone())?),
+                None => (input.clone(), encoded.clone()),
+            };
+            let len = in_arr.len();
+
+            // Build sparse, dense, sliced-bit-offset, all-false, and all-true masks.
+            let sparse = Mask::from_iter((0..len).map(|i| i % 17 == 0));
+            let dense = Mask::from_iter((0..len).map(|i| i % 3 != 0));
+            let offset_full = Mask::from_iter((0..len + 13).map(|i| i % 5 == 1 || i % 9 == 0));
+            let offset_sliced = offset_full.slice(7..7 + len);
+            let masks = [
+                sparse,
+                dense,
+                offset_sliced,
+                Mask::new_false(len),
+                Mask::new_true(len),
+            ];
+
+            for mask in &masks {
+                // LIKE: equals, starts_with, ends_with, contains (case-sensitive, CI, negated).
+                for (pat, negated, ci) in [
+                    ("https://shop.example.com/google/cart", false, false),
+                    ("https://search.example.com/%", false, false),
+                    ("%/details", false, false),
+                    ("%google%", false, false),
+                    ("%google%", false, true),
+                    ("%google%", true, false),
+                    ("%nonexistent_xyz%", false, false),
+                    ("%", false, false),
+                ] {
+                    let opts = LikeOptions {
+                        negated,
+                        case_insensitive: ci,
+                    };
+                    let pat_arr = ConstantArray::new(pat, len).into_array();
+                    let actual = eval_mask_with_selection(
+                        Like::try_new(enc_arr.clone(), pat_arr.clone(), opts)?.into_array(),
+                        mask,
+                        true,
+                    )?;
+                    let expected = eval_mask_with_selection(
+                        Like::try_new(in_arr.clone(), pat_arr, opts)?.into_array(),
+                        mask,
+                        false,
+                    )?;
+                    assert_eq!(
+                        actual, expected,
+                        "Like mismatch pat={pat} neg={negated} ci={ci} slice={slice:?}"
+                    );
+                }
+
+                // Compare: all 6 operators.
+                for op in [
+                    CompareOperator::Eq,
+                    CompareOperator::NotEq,
+                    CompareOperator::Lt,
+                    CompareOperator::Lte,
+                    CompareOperator::Gt,
+                    CompareOperator::Gte,
+                ] {
+                    let rhs = ConstantArray::new("https://docs.example.com/Google/guide", len)
+                        .into_array();
+                    let actual = eval_mask_with_selection(
+                        enc_arr.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?,
+                        mask,
+                        true,
+                    )?;
+                    let expected = eval_mask_with_selection(
+                        in_arr.compare(rhs, op, CompareMode::TOTAL_ORDER)?,
+                        mask,
+                        false,
+                    )?;
+                    assert_eq!(
+                        actual, expected,
+                        "Compare mismatch op={op:?} slice={slice:?}"
+                    );
+                }
+
+                // Between: strict & non-strict bounds.
+                let lower = ConstantArray::new("https://cdn.example.com/", len).into_array();
+                let upper = ConstantArray::new("https://shop.example.com/z", len).into_array();
+                let opts = BetweenOptions {
+                    lower_strict: StrictComparison::NonStrict,
+                    upper_strict: StrictComparison::Strict,
+                };
+                let actual = eval_mask_with_selection(
+                    enc_arr
+                        .clone()
+                        .between(lower.clone(), upper.clone(), opts.clone())?,
+                    mask,
+                    true,
+                )?;
+                let expected = eval_mask_with_selection(
+                    in_arr.clone().between(lower, upper, opts)?,
+                    mask,
+                    false,
+                )?;
+                assert_eq!(actual, expected, "Between mismatch slice={slice:?}");
+            }
+        }
+    }
+
+    // Defensive check: mismatched selection mask length is ignored safely.
+    let input = sample_nullable().into_array();
+    let encoded = compress_frse(&input, &mut ctx)?.into_array();
+    let wrong_mask = Mask::new_false(input.len() + 3);
+    let mut mismatched_ctx = SESSION
+        .create_execution_ctx()
+        .with_selection_mask(wrong_mask);
+    let pat = ConstantArray::new("%US%", input.len()).into_array();
+    let actual = Like::try_new(encoded, pat.clone(), LikeOptions::default())?.into_array();
+    let expected = Like::try_new(input, pat, LikeOptions::default())?.into_array();
+    assert_arrays_eq!(actual, expected, &mut mismatched_ctx);
+
     Ok(())
 }

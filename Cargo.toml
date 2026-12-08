@@ -52,6 +52,7 @@ members = [
     "xtask",
     # Encodings
     "encodings/fastlanes",
+    "encodings/frse",
     "encodings/decimal-byte-parts",
     "encodings/sequence",
     "encodings/alp",
@@ -169,6 +170,7 @@ fastlanes = { version = "0.8.3", features = ["runtime"] }
 fearless_simd = "1.2.0"
 fearless_simd_macros = "0.1.0"
 flatbuffers = "25.2.10"
+frse = { path = "../frse/crates/frse" }
 fsst-rs = "0.7.0"
 futures = { version = "0.3.31", default-features = false }
 fuzzy-matcher = "0.3"
@@ -325,6 +327,7 @@ vortex-error = { version = "0.1.0", path = "./vortex-error", default-features = 
 vortex-expr = { version = "0.1.0", path = "./vortex-expr", default-features = false }
 vortex-fastlanes = { version = "0.1.0", path = "./encodings/fastlanes", default-features = false }
 vortex-file = { version = "0.1.0", path = "./vortex-file", default-features = false }
+vortex-frse = { version = "0.1.0", path = "./encodings/frse", default-features = false }
 vortex-fsst = { version = "0.1.0", path = "./encodings/fsst", default-features = false }
 vortex-functions = { version = "0.1.0", path = "./vortex-functions", default-features = false }
 # Path-only: a test-only, unpublished crate, stripped from published dev-dependencies.

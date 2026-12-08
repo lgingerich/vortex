@@ -38,11 +38,19 @@ impl ByteLengthKernel for Frse {
         let rows = block.rows();
 
         let mut lengths = BufferMut::<u64>::with_capacity(len);
-        for row_id in start_u32..stop_u32 {
-            let byte_len = rows
-                .byte_len(row_id)
-                .map_err(|e| vortex_err!("FRSE byte_len failed at row {row_id}: {e}"))?;
-            lengths.push(u64::from(byte_len));
+        const CHUNK: u32 = 1024;
+        let mut chunk_buf = [0u32; CHUNK as usize];
+        let mut cursor = start_u32;
+        while cursor < stop_u32 {
+            let chunk_len = (stop_u32 - cursor).min(CHUNK);
+            let chunk_end = cursor + chunk_len;
+            let chunk_slice = &mut chunk_buf[..chunk_len as usize];
+            rows.byte_lengths_range(cursor..chunk_end, chunk_slice)
+                .map_err(|e| {
+                    vortex_err!("FRSE byte_lengths_range failed for {cursor}..{chunk_end}: {e}")
+                })?;
+            lengths.extend(chunk_slice.iter().map(|&n| u64::from(n)));
+            cursor = chunk_end;
         }
 
         Ok(Some(

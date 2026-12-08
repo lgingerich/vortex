@@ -3,6 +3,8 @@
 
 //! String compression schemes.
 
+#[cfg(target_pointer_width = "64")]
+mod frse;
 mod fsst;
 mod sparse;
 
@@ -13,6 +15,8 @@ mod zstd_buffers;
 
 mod onpair;
 
+#[cfg(target_pointer_width = "64")]
+pub use frse::FrseScheme;
 pub use fsst::FSSTScheme;
 pub use onpair::OnPairScheme;
 pub use sparse::NullDominatedSparseScheme;

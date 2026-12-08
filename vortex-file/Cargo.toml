@@ -61,6 +61,9 @@ vortex-utils = { workspace = true, features = ["dashmap"] }
 vortex-zigzag = { workspace = true }
 vortex-zstd = { workspace = true, optional = true }
 
+[target.'cfg(target_pointer_width = "64")'.dependencies]
+vortex-frse = { workspace = true }
+
 [dev-dependencies]
 allocator-api2 = { workspace = true }
 divan = { workspace = true }

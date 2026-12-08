@@ -33,6 +33,9 @@ static DELTA_SCHEME: integer::DeltaScheme = integer::DeltaScheme::new(1.25);
 static ONPAIR_SCHEME: string::OnPairScheme =
     string::OnPairScheme::new(DEFAULT_CONFIG.max_dict_bits);
 
+#[cfg(target_pointer_width = "64")]
+static FRSE_SCHEME: string::FrseScheme = string::FrseScheme::DEFAULT;
+
 type SchemeRegistration = (SchemeId, &'static dyn Scheme);
 type SchemeRegistry = Arc<RwLock<Vec<SchemeRegistration>>>;
 
@@ -91,6 +94,8 @@ impl Default for CompressionSession {
             // selector keeps whichever is smaller per column.
             &string::FSSTScheme,
             &ONPAIR_SCHEME,
+            #[cfg(target_pointer_width = "64")]
+            &FRSE_SCHEME,
             &string::NullDominatedSparseScheme,
             #[cfg(feature = "zstd")]
             &string::ZstdScheme,

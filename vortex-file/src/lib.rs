@@ -188,6 +188,8 @@ mod forever_constant {
 /// writer is gated separately by the editions enabled on its session.
 pub fn register_default_encodings(session: &VortexSession) {
     vortex_bytebool::initialize(session);
+    #[cfg(target_pointer_width = "64")]
+    vortex_frse::initialize(session);
     vortex_fsst::initialize(session);
     vortex_onpair::initialize(session);
     vortex_zigzag::initialize(session);
@@ -314,6 +316,20 @@ mod default_encoding_tests {
                 .kernels()
                 .has_execute_parent(Filter.id(), OnPair.id())
         );
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(
+                session
+                    .arrays()
+                    .registry()
+                    .contains_key(&vortex_frse::Frse.id())
+            );
+            assert!(
+                session
+                    .kernels()
+                    .has_execute_parent(Filter.id(), vortex_frse::Frse.id())
+            );
+        }
     }
 
     #[test]

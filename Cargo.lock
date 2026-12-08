@@ -10071,6 +10071,7 @@ dependencies = [
  "vortex-bench",
  "vortex-btrblocks",
  "vortex-cloud",
+ "vortex-frse",
  "vortex-fsst",
  "vortex-onpair",
 ]
@@ -11070,6 +11071,7 @@ dependencies = [
  "vortex-expr",
  "vortex-fastlanes",
  "vortex-file",
+ "vortex-frse",
  "vortex-fsst",
  "vortex-functions",
  "vortex-io",
@@ -11319,6 +11321,7 @@ dependencies = [
  "vortex-elias-fano",
  "vortex-error",
  "vortex-fastlanes",
+ "vortex-frse",
  "vortex-fsst",
  "vortex-mask",
  "vortex-onpair",
@@ -11845,6 +11848,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-fastlanes",
+ "vortex-frse",
  "vortex-fsst",
  "vortex-functions",
  "vortex-io",
@@ -11869,11 +11873,13 @@ name = "vortex-frse"
 version = "0.1.0"
 dependencies = [
  "frse",
+ "num-traits",
  "prost 0.14.6",
  "rstest",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
 ]

@@ -97,6 +97,8 @@ impl CompressionMode {
                 // two is kept.
                 #[cfg(feature = "zstd")]
                 excluded.push(string::ZstdScheme.id());
+                #[cfg(target_pointer_width = "64")]
+                excluded.push(string::FrseScheme::DEFAULT.id());
                 #[cfg(feature = "pco")]
                 excluded.extend([integer::PcoScheme.id(), float::PcoScheme.id()]);
             }

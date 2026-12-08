@@ -355,6 +355,13 @@ pub mod encodings {
         pub use vortex_fastlanes::*;
     }
 
+    #[cfg(target_pointer_width = "64")]
+    /// Framed Residual String Encoding (FRSE).
+    pub mod frse {
+        #[doc(no_inline)]
+        pub use vortex_frse::*;
+    }
+
     /// Fast Static Symbol Table string encoding.
     pub mod fsst {
         #[doc(no_inline)]

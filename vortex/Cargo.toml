@@ -54,6 +54,9 @@ vortex-uuid = { workspace = true }
 vortex-zigzag = { workspace = true }
 vortex-zstd = { workspace = true, optional = true }
 
+[target.'cfg(target_pointer_width = "64")'.dependencies]
+vortex-frse = { workspace = true }
+
 [dev-dependencies]
 anyhow = { workspace = true }
 arrow-array = { workspace = true }

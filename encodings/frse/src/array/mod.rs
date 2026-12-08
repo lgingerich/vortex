@@ -208,13 +208,14 @@ impl FrseData {
         Ok(self.block.get_or_init(|| Arc::new(parsed)))
     }
 
-    /// Borrow the memoized [`FrseBlock`], parsing and validating `wire_bytes` on first access.
+    /// Borrow the memoized [`FrseBlock`], parsing `wire_bytes` on first access.
     pub fn block(&self) -> VortexResult<&Arc<FrseBlock>> {
         if let Some(block) = self.block.get() {
             return Ok(block);
         }
-        let parsed = FrseBlock::from_bytes(self.wire_bytes().as_slice(), &ReadOptions::default())
-            .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
+        let parsed =
+            FrseBlock::from_bytes_trusted(self.wire_bytes().as_slice(), &ReadOptions::default())
+                .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
         vortex_ensure_eq!(
             parsed.row_count() as usize,
             self.unsliced_n_rows,

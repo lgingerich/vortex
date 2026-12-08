@@ -181,6 +181,33 @@ impl FrseData {
         self.slice_start == 0 && self.slice_stop == self.unsliced_n_rows
     }
 
+    /// Return the already-memoized [`FrseBlock`] without triggering a parse.
+    pub(crate) fn block_if_loaded(&self) -> Option<&Arc<FrseBlock>> {
+        self.block.get()
+    }
+
+    /// Borrow the memoized [`FrseBlock`], materializing from `block_ref` (skipping redundant
+    /// CRC32C verification) if not yet cached.
+    pub(crate) fn block_from_ref(
+        &self,
+        block_ref: &FrseBlockRef<'_>,
+    ) -> VortexResult<&Arc<FrseBlock>> {
+        if let Some(block) = self.block.get() {
+            return Ok(block);
+        }
+        let parsed = block_ref
+            .to_owned_block()
+            .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
+        vortex_ensure_eq!(
+            parsed.row_count() as usize,
+            self.unsliced_n_rows,
+            "FRSE wire block row count ({}) does not match metadata ({})",
+            parsed.row_count(),
+            self.unsliced_n_rows
+        );
+        Ok(self.block.get_or_init(|| Arc::new(parsed)))
+    }
+
     /// Borrow the memoized [`FrseBlock`], parsing and validating `wire_bytes` on first access.
     pub fn block(&self) -> VortexResult<&Arc<FrseBlock>> {
         if let Some(block) = self.block.get() {

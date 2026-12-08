@@ -5,6 +5,8 @@ use vortex_array::ArrayView;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_buffer::BitBuffer;
+use vortex_buffer::Buffer;
+#[cfg(not(target_endian = "little"))]
 use vortex_buffer::ByteBuffer;
 
 use crate::Frse;
@@ -37,17 +39,23 @@ pub(crate) fn scalar_bytes(constant: &Scalar) -> Option<Vec<u8>> {
 
 /// Convert an FRSE 64-bit LSB-first block bitmap into a Vortex [`BitBuffer`]
 /// covering `array`'s logical slice (`slice_start..slice_stop`).
-pub(crate) fn bitmap_to_bit_buffer(array: ArrayView<'_, Frse>, words: &[u64]) -> BitBuffer {
+pub(crate) fn bitmap_to_bit_buffer(array: ArrayView<'_, Frse>, words: Vec<u64>) -> BitBuffer {
     let data = array.data();
     let unsliced_len = data.unsliced_n_rows();
     if array.is_empty() {
         return BitBuffer::empty();
     }
-    let mut bytes = Vec::with_capacity(size_of_val(words));
-    for &word in words {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    let full = BitBuffer::new(ByteBuffer::from(bytes), unsliced_len);
+    #[cfg(target_endian = "little")]
+    let bytes = Buffer::from(words).into_byte_buffer();
+    #[cfg(not(target_endian = "little"))]
+    let bytes = {
+        let mut out = Vec::with_capacity(size_of_val(words.as_slice()));
+        for word in words {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        ByteBuffer::from(out)
+    };
+    let full = BitBuffer::new(bytes, unsliced_len);
     if data.is_unsliced() {
         full
     } else {

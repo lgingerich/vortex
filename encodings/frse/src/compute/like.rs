@@ -43,41 +43,86 @@ impl LikeKernel for Frse {
             return Ok(Some(BoolArray::new(BitBuffer::empty(), validity).into_array()));
         }
 
-        let block = array.data().block()?;
         let matches = match parsed {
             Pattern::Any => BitBuffer::new_set(array.len()),
             Pattern::Equals(literal) => {
-                if !options.case_insensitive && !block.prune().might_contain(&literal) {
-                    BitBuffer::new_unset(array.len())
-                } else {
-                    let mut words = Vec::new();
-                    let res = if options.case_insensitive {
-                        block.filter().ignore_ascii_case().eq(&literal, &mut words)
-                    } else {
-                        block.filter().eq(&literal, &mut words)
+                if !options.case_insensitive {
+                    let block = match array.data().block_if_loaded() {
+                        Some(block) => block,
+                        None => {
+                            let block_ref = array.data().block_ref()?;
+                            if !block_ref.might_contain(&literal) {
+                                let matches = if options.negated {
+                                    BitBuffer::new_set(array.len())
+                                } else {
+                                    BitBuffer::new_unset(array.len())
+                                };
+                                return Ok(Some(BoolArray::new(matches, validity).into_array()));
+                            }
+                            array.data().block_from_ref(&block_ref)?
+                        }
                     };
-                    res.map_err(|e| vortex_err!("FRSE like eq filter failed: {e}"))?;
-                    bitmap_to_bit_buffer(array, &words)
+                    if !block.prune().might_contain(&literal) {
+                        BitBuffer::new_unset(array.len())
+                    } else {
+                        let mut words = Vec::new();
+                        block
+                            .filter()
+                            .eq(&literal, &mut words)
+                            .map_err(|e| vortex_err!("FRSE like eq filter failed: {e}"))?;
+                        bitmap_to_bit_buffer(array, words)
+                    }
+                } else {
+                    let block = array.data().block()?;
+                    let mut words = Vec::new();
+                    block
+                        .filter()
+                        .ignore_ascii_case()
+                        .eq(&literal, &mut words)
+                        .map_err(|e| vortex_err!("FRSE like eq filter failed: {e}"))?;
+                    bitmap_to_bit_buffer(array, words)
                 }
             }
             Pattern::StartsWith(literal) => {
-                if !options.case_insensitive && !block.prune().might_contain_prefix(&literal) {
-                    BitBuffer::new_unset(array.len())
-                } else {
-                    let mut words = Vec::new();
-                    let res = if options.case_insensitive {
+                if !options.case_insensitive {
+                    let block = match array.data().block_if_loaded() {
+                        Some(block) => block,
+                        None => {
+                            let block_ref = array.data().block_ref()?;
+                            if !block_ref.might_contain_prefix(&literal) {
+                                let matches = if options.negated {
+                                    BitBuffer::new_set(array.len())
+                                } else {
+                                    BitBuffer::new_unset(array.len())
+                                };
+                                return Ok(Some(BoolArray::new(matches, validity).into_array()));
+                            }
+                            array.data().block_from_ref(&block_ref)?
+                        }
+                    };
+                    if !block.prune().might_contain_prefix(&literal) {
+                        BitBuffer::new_unset(array.len())
+                    } else {
+                        let mut words = Vec::new();
                         block
                             .filter()
-                            .ignore_ascii_case()
                             .starts_with(&literal, &mut words)
-                    } else {
-                        block.filter().starts_with(&literal, &mut words)
-                    };
-                    res.map_err(|e| vortex_err!("FRSE like starts_with filter failed: {e}"))?;
-                    bitmap_to_bit_buffer(array, &words)
+                            .map_err(|e| vortex_err!("FRSE like starts_with filter failed: {e}"))?;
+                        bitmap_to_bit_buffer(array, words)
+                    }
+                } else {
+                    let block = array.data().block()?;
+                    let mut words = Vec::new();
+                    block
+                        .filter()
+                        .ignore_ascii_case()
+                        .starts_with(&literal, &mut words)
+                        .map_err(|e| vortex_err!("FRSE like starts_with filter failed: {e}"))?;
+                    bitmap_to_bit_buffer(array, words)
                 }
             }
             Pattern::EndsWith(literal) => {
+                let block = array.data().block()?;
                 let mut words = Vec::new();
                 let res = if options.case_insensitive {
                     block
@@ -88,23 +133,44 @@ impl LikeKernel for Frse {
                     block.filter().ends_with(&literal, &mut words)
                 };
                 res.map_err(|e| vortex_err!("FRSE like ends_with filter failed: {e}"))?;
-                bitmap_to_bit_buffer(array, &words)
+                bitmap_to_bit_buffer(array, words)
             }
             Pattern::Contains(literal) => {
-                if !options.case_insensitive && !block.prune().might_contain_substring(&literal) {
-                    BitBuffer::new_unset(array.len())
-                } else {
-                    let mut words = Vec::new();
-                    let res = if options.case_insensitive {
+                if !options.case_insensitive {
+                    let block = match array.data().block_if_loaded() {
+                        Some(block) => block,
+                        None => {
+                            let block_ref = array.data().block_ref()?;
+                            if !block_ref.might_contain_substring(&literal) {
+                                let matches = if options.negated {
+                                    BitBuffer::new_set(array.len())
+                                } else {
+                                    BitBuffer::new_unset(array.len())
+                                };
+                                return Ok(Some(BoolArray::new(matches, validity).into_array()));
+                            }
+                            array.data().block_from_ref(&block_ref)?
+                        }
+                    };
+                    if !block.prune().might_contain_substring(&literal) {
+                        BitBuffer::new_unset(array.len())
+                    } else {
+                        let mut words = Vec::new();
                         block
                             .filter()
-                            .ignore_ascii_case()
                             .contains(&literal, &mut words)
-                    } else {
-                        block.filter().contains(&literal, &mut words)
-                    };
-                    res.map_err(|e| vortex_err!("FRSE like contains filter failed: {e}"))?;
-                    bitmap_to_bit_buffer(array, &words)
+                            .map_err(|e| vortex_err!("FRSE like contains filter failed: {e}"))?;
+                        bitmap_to_bit_buffer(array, words)
+                    }
+                } else {
+                    let block = array.data().block()?;
+                    let mut words = Vec::new();
+                    block
+                        .filter()
+                        .ignore_ascii_case()
+                        .contains(&literal, &mut words)
+                        .map_err(|e| vortex_err!("FRSE like contains filter failed: {e}"))?;
+                    bitmap_to_bit_buffer(array, words)
                 }
             }
         };

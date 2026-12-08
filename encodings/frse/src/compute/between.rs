@@ -63,7 +63,7 @@ impl BetweenKernel for Frse {
                 .filter()
                 .between(lower_bound, upper_bound, &mut words)
                 .map_err(|e| vortex_err!("FRSE between filter failed: {e}"))?;
-            bitmap_to_bit_buffer(array, &words)
+            bitmap_to_bit_buffer(array, words)
         };
 
         Ok(Some(BoolArray::new(bits, validity).into_array()))

@@ -19,15 +19,26 @@ impl ByteLengthKernel for Frse {
         array: ArrayView<'_, Self>,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        let len = array.len();
+        if len == 0 {
+            return Ok(Some(
+                PrimitiveArray::new(BufferMut::<u64>::empty().freeze(), array.array_validity())
+                    .into_array(),
+            ));
+        }
+
+        let slice_start = array.data().slice_start();
+        let slice_stop = array.data().slice_stop();
+        let start_u32 = u32::try_from(slice_start)
+            .map_err(|_| vortex_err!("FRSE slice_start overflows u32"))?;
+        let stop_u32 = u32::try_from(slice_stop)
+            .map_err(|_| vortex_err!("FRSE slice_stop overflows u32"))?;
+
         let block = array.data().block()?;
         let rows = block.rows();
-        let slice_start = array.data().slice_start();
-        let len = array.len();
 
         let mut lengths = BufferMut::<u64>::with_capacity(len);
-        for i in 0..len {
-            let row_id = u32::try_from(slice_start + i)
-                .map_err(|_| vortex_err!("FRSE row_id overflows u32"))?;
+        for row_id in start_u32..stop_u32 {
             let byte_len = rows
                 .byte_len(row_id)
                 .map_err(|e| vortex_err!("FRSE byte_len failed at row {row_id}: {e}"))?;

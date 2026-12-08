@@ -36,21 +36,28 @@ impl FilterKernel for Frse {
                 ))
             }
             Mask::Values(values) => {
-                let slice_start = array.data().slice_start();
-                let mut row_ids = Vec::with_capacity(values.true_count());
-                for &idx in values.indices() {
-                    let row_id = u32::try_from(slice_start + idx)
-                        .map_err(|_| vortex_err!("FRSE filter row_id overflows u32"))?;
-                    row_ids.push(row_id);
-                }
-
                 let block = array.data().block()?;
                 let mut out_bytes = Vec::new();
                 let mut offsets = Vec::new();
-                block
-                    .decode()
-                    .indices(&row_ids, &mut out_bytes, &mut offsets)
-                    .map_err(|e| vortex_err!("FRSE filter decode failed: {e}"))?;
+                if array.data().is_unsliced() {
+                    let words: Vec<u64> = values.bit_buffer().chunks().iter_padded().collect();
+                    block
+                        .decode()
+                        .mask(&words, &mut out_bytes, &mut offsets)
+                        .map_err(|e| vortex_err!("FRSE filter mask decode failed: {e}"))?;
+                } else {
+                    let slice_start = array.data().slice_start();
+                    let mut row_ids = Vec::with_capacity(values.true_count());
+                    for &idx in values.indices() {
+                        let row_id = u32::try_from(slice_start + idx)
+                            .map_err(|_| vortex_err!("FRSE filter row_id overflows u32"))?;
+                        row_ids.push(row_id);
+                    }
+                    block
+                        .decode()
+                        .indices(&row_ids, &mut out_bytes, &mut offsets)
+                        .map_err(|e| vortex_err!("FRSE filter decode failed: {e}"))?;
+                }
 
                 let lengths: Vec<u32> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
                 let (buffers, views) =

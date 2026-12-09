@@ -16,9 +16,14 @@ use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_si
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::FilterArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::VarBinArray;
+use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::VarBinBuilder;
@@ -31,14 +36,19 @@ use vortex_array::compute::conformance::mask::test_mask_conformance;
 use vortex_array::compute::conformance::take::test_take_conformance;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
+use vortex_array::validity::Validity;
+use vortex_buffer::BitBuffer;
+use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
@@ -47,10 +57,13 @@ use vortex_functions::between::BetweenOptions;
 use vortex_functions::between::StrictComparison;
 use vortex_functions::builtins::ArrayFunctions;
 use vortex_functions::byte_length::ByteLength;
+use vortex_functions::is_null::IsNull;
 use vortex_functions::like::Like;
 use vortex_functions::like::LikeOptions;
 use vortex_functions::list_contains::InList;
 use vortex_functions::list_contains::ListContains;
+use vortex_functions::lower::Lower;
+use vortex_functions::strpos::Strpos;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
@@ -885,6 +898,327 @@ fn test_zero_copy_pruning_never_loads_block() -> VortexResult<()> {
     let expected_like = Like::try_new(raw, pat, LikeOptions::default())?.into_array();
     assert_arrays_eq!(actual_like, expected_like, &mut ctx);
     assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
+
+    Ok(())
+}
+
+fn whole_dict_mixed_strings(n: usize) -> VarBinViewArray {
+    // Mix of empty, <=12B inline (1B, 12B), and >12B out-of-line (13B, long URLs).
+    let palette = [
+        "",
+        "A",
+        "twelve_bytes",
+        "thirteenBytes",
+        "https://service.example.com/v1/checkout/ERROR",
+        "https://service.example.com/v1/payments/WARN",
+    ];
+    let values: Vec<&str> = (0..n).map(|i| palette[i % palette.len()]).collect();
+    VarBinViewArray::from_iter_str(values)
+}
+
+fn whole_dict_nullable_strings(n: usize) -> VarBinViewArray {
+    let palette = [
+        Some("INFO"),
+        None,
+        Some(""),
+        Some("twelve_bytes"),
+        Some("https://service.example.com/v1/orders/FAILED"),
+        None,
+    ];
+    let values: Vec<Option<&str>> = (0..n).map(|i| palette[i % palette.len()]).collect();
+    VarBinViewArray::from_iter_nullable_str(values)
+}
+
+#[test]
+fn test_whole_dictionary_scalar_fn_pushdown_nullable_and_non_strict() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw_null = whole_dict_nullable_strings(128).into_array();
+    let enc_null = compress_frse(&raw_null, &mut ctx)?.into_array();
+
+    // Sliced + nullable WholeDictionary with nulls: strict `Lower` pushes down, non-strict
+    // `FillNull` / `IsNull` do NOT push down when nulls exist, and all match canonical.
+    for range in [0..128, 7..115] {
+        let enc_slice = enc_null.slice(range.clone())?.optimize_ctx(&SESSION)?;
+        let raw_slice = raw_null.slice(range)?;
+
+        let lowered_null =
+            ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![enc_slice.clone()])?
+                .into_array()
+                .optimize_ctx(&SESSION)?;
+        assert!(lowered_null.is::<Dict>());
+        let expected_lower_null =
+            ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![raw_slice.clone()])?.into_array();
+        assert_arrays_eq!(lowered_null, expected_lower_null, &mut ctx);
+
+        let fallback = ConstantArray::new("FALLBACK", enc_slice.len()).into_array();
+        let filled = ScalarFnArray::try_new(
+            FillNull.bind(EmptyOptions),
+            vec![enc_slice.clone(), fallback.clone()],
+        )?
+        .into_array()
+        .optimize_ctx(&SESSION)?;
+        assert!(
+            !filled.is::<Dict>(),
+            "non-strict FillNull must not push down over nullable codes with nulls"
+        );
+        let expected_filled = ScalarFnArray::try_new(
+            FillNull.bind(EmptyOptions),
+            vec![raw_slice.clone(), fallback],
+        )?
+        .into_array();
+        assert_arrays_eq!(filled, expected_filled, &mut ctx);
+
+        let is_null = ScalarFnArray::try_new(IsNull.bind(EmptyOptions), vec![enc_slice])?
+            .into_array()
+            .optimize_ctx(&SESSION)?;
+        assert!(!is_null.is::<Dict>());
+        let expected_is_null =
+            ScalarFnArray::try_new(IsNull.bind(EmptyOptions), vec![raw_slice])?.into_array();
+        assert_arrays_eq!(is_null, expected_is_null, &mut ctx);
+    }
+
+    // Nullable WholeDictionary with AllValid validity: non-strict `IsNull` can safely push down.
+    let raw = whole_dict_mixed_strings(128).into_array();
+    let raw_all_valid_nullable = raw
+        .cast(DType::Utf8(Nullability::Nullable))?
+        .execute::<VarBinViewArray>(&mut ctx)?
+        .into_array();
+    let enc_all_valid_nullable = compress_frse(&raw_all_valid_nullable, &mut ctx)?.into_array();
+    let is_null_av =
+        ScalarFnArray::try_new(IsNull.bind(EmptyOptions), vec![enc_all_valid_nullable])?
+            .into_array()
+            .optimize_ctx(&SESSION)?;
+    let expected_is_null_av =
+        ScalarFnArray::try_new(IsNull.bind(EmptyOptions), vec![raw_all_valid_nullable])?
+            .into_array();
+    assert_arrays_eq!(is_null_av, expected_is_null_av, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn test_whole_dictionary_scalar_fn_pushdown_and_native_bypass() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = whole_dict_mixed_strings(128).into_array();
+    let encoded = compress_frse(&raw, &mut ctx)?;
+    assert!(encoded.data().block()?.as_whole_dictionary().is_some());
+    let encoded_arr = encoded.into_array();
+
+    // 1. Non-native unary ScalarFn (`Lower`) pushes down to DictArray over unique values.
+    let lowered = ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![encoded_arr.clone()])?
+        .into_array()
+        .optimize_ctx(&SESSION)?;
+    assert!(
+        lowered.is::<Dict>(),
+        "expected Lower(WholeDictionary Frse) to rewrite to Dict, got {}",
+        lowered.encoding_id()
+    );
+    assert_eq!(lowered.as_::<Dict>().codes().dtype().as_ptype(), PType::U8);
+    let expected_lower =
+        ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![raw.clone()])?.into_array();
+    assert_arrays_eq!(lowered, expected_lower, &mut ctx);
+
+    // 2. Non-native binary ScalarFn (`Strpos` with constant needle) pushes down to DictArray.
+    let needle = ConstantArray::new("example", raw.len()).into_array();
+    let pos = ScalarFnArray::try_new(
+        Strpos.bind(EmptyOptions),
+        vec![encoded_arr.clone(), needle.clone()],
+    )?
+    .into_array()
+    .optimize_ctx(&SESSION)?;
+    assert!(pos.is::<Dict>());
+    let expected_pos =
+        ScalarFnArray::try_new(Strpos.bind(EmptyOptions), vec![raw.clone(), needle])?.into_array();
+    assert_arrays_eq!(pos, expected_pos, &mut ctx);
+
+    // 3. Cast: nullability-only cast stays Frse without rewriting to Dict.
+    let cast_null = encoded_arr
+        .cast(DType::Utf8(Nullability::Nullable))?
+        .optimize_ctx(&SESSION)?;
+    assert!(cast_null.is::<Frse>());
+    assert_arrays_eq!(
+        cast_null,
+        raw.cast(DType::Utf8(Nullability::Nullable))?,
+        &mut ctx
+    );
+
+    // 4. Native Frse scalar fns (Like, Compare, ByteLength) MUST NOT be intercepted into Dict.
+    let pat = ConstantArray::new("%example%", raw.len()).into_array();
+    let like_opt = Like::try_new(encoded_arr.clone(), pat, LikeOptions::default())?
+        .into_array()
+        .optimize_ctx(&SESSION)?;
+    assert!(!like_opt.is::<Dict>());
+
+    let rhs = ConstantArray::new("A", raw.len()).into_array();
+    let cmp_opt = encoded_arr
+        .compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?
+        .optimize_ctx(&SESSION)?;
+    assert!(!cmp_opt.is::<Dict>());
+
+    let bl_opt = ScalarFnArray::try_new(ByteLength.bind(EmptyOptions), vec![encoded_arr])?
+        .into_array()
+        .optimize_ctx(&SESSION)?;
+    assert!(!bl_opt.is::<Dict>());
+
+    // 5. Framed block (non-WholeDictionary) does not trigger WholeDictionary pushdown.
+    let framed_cfg = CodecConfig::default().with_whole_dictionary(false);
+    let framed = frse_compress(&raw, framed_cfg, &mut ctx)?;
+    assert!(
+        framed
+            .as_::<Frse>()
+            .data()
+            .block()?
+            .as_whole_dictionary()
+            .is_none()
+    );
+    let framed_lower = ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![framed])?
+        .into_array()
+        .optimize_ctx(&SESSION)?;
+    assert!(!framed_lower.is::<Dict>());
+    assert_arrays_eq!(framed_lower, expected_lower, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn test_whole_dictionary_filter_and_take_dict_fast_path() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = whole_dict_nullable_strings(256).into_array();
+    let encoded = compress_frse(&raw, &mut ctx)?;
+    assert!(encoded.data().block()?.as_whole_dictionary().is_some());
+    let encoded_arr = encoded.into_array();
+
+    // 1. Filter with true_count > dict_count (both high-selectivity >= 25% and sparse < 25%).
+    for stride in [2usize, 8usize] {
+        let mask = Mask::from(BitBuffer::from_iter((0..256).map(|i| i % stride == 0)));
+        for range in [0..256, 5..240] {
+            let enc_slice = encoded_arr.slice(range.clone())?.optimize_ctx(&SESSION)?;
+            let raw_slice = raw.slice(range.clone())?;
+            let sub_mask = mask.slice(range);
+            let filtered = FilterArray::try_new(enc_slice, sub_mask.clone())?
+                .into_array()
+                .execute::<ArrayRef>(&mut ctx)?;
+            assert!(
+                filtered.is::<Dict>(),
+                "expected Filter(WholeDictionary) with {} rows to return Dict, got {}",
+                sub_mask.true_count(),
+                filtered.encoding_id()
+            );
+            let expected = FilterArray::try_new(raw_slice, sub_mask)?.into_array();
+            assert_arrays_eq!(filtered, expected, &mut ctx);
+        }
+    }
+
+    // 2. Very selective filter (true_count <= dict_count and < 64) decodes to VarBinView.
+    let tiny_mask = Mask::from(BitBuffer::from_iter((0..256).map(|i| i == 3 || i == 100)));
+    let tiny_filtered = FilterArray::try_new(encoded_arr.clone(), tiny_mask.clone())?
+        .into_array()
+        .execute::<ArrayRef>(&mut ctx)?;
+    assert!(tiny_filtered.is::<VarBinView>());
+    let expected_tiny = FilterArray::try_new(raw.clone(), tiny_mask)?.into_array();
+    assert_arrays_eq!(tiny_filtered, expected_tiny, &mut ctx);
+
+    // 3. Filter with > 256 dictionary entries uses u16 codes.
+    let large_dict_vals: Vec<String> = (0..1024)
+        .map(|i| format!("entry_{:04}_payload", i % 300))
+        .collect();
+    let raw_u16 = VarBinViewArray::from_iter_str(large_dict_vals).into_array();
+    let enc_u16 = compress_frse(&raw_u16, &mut ctx)?;
+    assert!(enc_u16.data().block()?.as_whole_dictionary().is_some());
+    let mask_u16 = Mask::from(BitBuffer::from_iter((0..1024).map(|i| i % 2 == 0)));
+    let filtered_u16 = FilterArray::try_new(enc_u16.into_array(), mask_u16.clone())?
+        .into_array()
+        .execute::<ArrayRef>(&mut ctx)?;
+    assert!(filtered_u16.is::<Dict>());
+    assert_eq!(
+        filtered_u16.as_::<Dict>().codes().dtype().as_ptype(),
+        PType::U16
+    );
+    let expected_u16 = FilterArray::try_new(raw_u16, mask_u16)?.into_array();
+    assert_arrays_eq!(filtered_u16, expected_u16, &mut ctx);
+
+    // 4. Take with indices.len() > dict_count returns DictArray (non-null and nullable indices).
+    let non_null_indices =
+        PrimitiveArray::from_iter((0..32u32).map(|i| (i * 7) % 200)).into_array();
+    let nullable_indices = PrimitiveArray::new(
+        Buffer::from_iter((0..32u32).map(|i| (i * 5) % 200)),
+        Validity::from_iter((0..32).map(|i| i % 4 != 0)),
+    )
+    .into_array();
+    for indices in [non_null_indices, nullable_indices] {
+        for range in [0..256, 10..240] {
+            let enc_slice = encoded_arr.slice(range.clone())?.optimize_ctx(&SESSION)?;
+            let raw_slice = raw.slice(range)?;
+            let taken = enc_slice
+                .take(indices.clone())?
+                .execute::<ArrayRef>(&mut ctx)?;
+            assert!(
+                taken.is::<Dict>(),
+                "expected Take(WholeDictionary) with {} indices to return Dict, got {}",
+                indices.len(),
+                taken.encoding_id()
+            );
+            let expected = raw_slice.take(indices.clone())?;
+            assert_arrays_eq!(taken, expected, &mut ctx);
+        }
+    }
+
+    // 5. Take with indices.len() <= dict_count decodes directly to VarBinView.
+    let small_indices = PrimitiveArray::from_iter([0u32, 5, 17]).into_array();
+    let small_taken = encoded_arr
+        .take(small_indices.clone())?
+        .execute::<ArrayRef>(&mut ctx)?;
+    assert!(small_taken.is::<VarBinView>());
+    let expected_small_taken = raw.take(small_indices)?;
+    assert_arrays_eq!(small_taken, expected_small_taken, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn test_whole_dictionary_zero_expansion_canonical() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = whole_dict_mixed_strings(512).into_array();
+    let encoded = compress_frse(&raw, &mut ctx)?;
+    let dict_bytes_len = encoded
+        .data()
+        .block()?
+        .as_whole_dictionary()
+        .ok_or_else(|| vortex_err!("low-cardinality strings should encode as WholeDictionary"))?
+        .dictionary_data()
+        .len();
+    let encoded_arr = encoded.into_array();
+
+    // Unsliced + sliced + empty slice.
+    for range in [0..512, 13..401, 50..50] {
+        let enc_slice = encoded_arr.slice(range.clone())?;
+        let raw_slice = raw.slice(range.clone())?;
+        let canonical = enc_slice.execute::<VarBinViewArray>(&mut ctx)?;
+        assert_arrays_eq!(canonical.clone().into_array(), raw_slice, &mut ctx);
+        if !range.is_empty() {
+            let total_buf_bytes: usize = canonical.data_buffers().iter().map(|b| b.len()).sum();
+            assert_eq!(
+                total_buf_bytes, dict_bytes_len,
+                "zero-expansion canonicalization should share the dictionary buffer without duplicating strings"
+            );
+        }
+    }
+
+    // Nullable WholeDictionary parity.
+    let raw_null = whole_dict_nullable_strings(256).into_array();
+    let enc_null = compress_frse(&raw_null, &mut ctx)?.into_array();
+    for range in [0..256, 9..200] {
+        let canonical = enc_null
+            .slice(range.clone())?
+            .execute::<VarBinViewArray>(&mut ctx)?;
+        assert_arrays_eq!(canonical.into_array(), raw_null.slice(range)?, &mut ctx);
+    }
+
+    // Framed fallback parity.
+    let framed_cfg = CodecConfig::default().with_whole_dictionary(false);
+    let framed = frse_compress(&raw, framed_cfg, &mut ctx)?;
+    let framed_canonical = framed.execute::<VarBinViewArray>(&mut ctx)?;
+    assert_arrays_eq!(framed_canonical.into_array(), raw, &mut ctx);
 
     Ok(())
 }

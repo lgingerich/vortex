@@ -8,6 +8,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::TakeExecute;
@@ -22,6 +23,8 @@ use vortex_mask::Mask;
 
 use crate::Frse;
 use crate::FrseArrayExt;
+use crate::whole_dictionary::build_dictionary_values;
+use crate::whole_dictionary::ids_to_codes_array;
 
 impl TakeExecute for Frse {
     fn take(
@@ -72,6 +75,36 @@ impl TakeExecute for Frse {
         });
 
         let block = array.data().block()?;
+        if let Some(wd) = block.as_whole_dictionary() {
+            let dict_count = wd.dictionary_count();
+            if dict_count > 0 && indices_prim.len() > dict_count as usize {
+                let taken_ids = match valid_positions {
+                    None => {
+                        let mut ids = Vec::with_capacity(row_ids.len());
+                        for &row_id in &row_ids {
+                            let id = wd.id_at(row_id).map_err(|e| {
+                                vortex_err!("FRSE WholeDictionary id_at failed: {e}")
+                            })?;
+                            ids.push(id);
+                        }
+                        ids
+                    }
+                    Some(positions) => {
+                        let mut ids = vec![0u32; indices_prim.len()];
+                        for (k, &pos) in positions.iter().enumerate() {
+                            ids[pos] = wd.id_at(row_ids[k]).map_err(|e| {
+                                vortex_err!("FRSE WholeDictionary id_at failed: {e}")
+                            })?;
+                        }
+                        ids
+                    }
+                };
+                let dict_values = build_dictionary_values(wd, &dtype)?;
+                let codes = ids_to_codes_array(taken_ids, dict_count, validity);
+                return Ok(Some(DictArray::try_new(codes, dict_values)?.into_array()));
+            }
+        }
+
         let mut out_bytes = Vec::new();
         let mut offsets = Vec::new();
         block
@@ -80,7 +113,10 @@ impl TakeExecute for Frse {
             .map_err(|e| vortex_err!("FRSE take decode failed: {e}"))?;
 
         let lengths = match valid_positions {
-            None => offsets.windows(2).map(|w| w[1] - w[0]).collect::<Vec<u32>>(),
+            None => offsets
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .collect::<Vec<u32>>(),
             Some(positions) => {
                 let mut lengths = vec![0u32; indices_prim.len()];
                 for (k, &pos) in positions.iter().enumerate() {

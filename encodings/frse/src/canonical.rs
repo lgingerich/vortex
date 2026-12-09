@@ -64,8 +64,9 @@ pub(super) fn canonicalize_frse(
     }
 
     let block = array.data().block()?;
-    if let Some(wd) = block.as_whole_dictionary()
-        && wd.dictionary_count() > 0
+    if let Some(dict_len) = block.whole_dictionary_count()
+        && dict_len > 0
+        && let Some(wd) = block.as_whole_dictionary()
     {
         return canonicalize_whole_dictionary(array, wd, validity);
     }

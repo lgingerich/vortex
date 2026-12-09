@@ -52,13 +52,15 @@ impl CastReduce for Frse {
         }
 
         let block = array.data().block()?;
+        let Some(dict_len) = block.whole_dictionary_count() else {
+            return Ok(None);
+        };
+        if dict_len == 0 || dict_len >= array.len() {
+            return Ok(None);
+        }
         let Some(wd) = block.as_whole_dictionary() else {
             return Ok(None);
         };
-        let dict_count = wd.dictionary_count();
-        if dict_count == 0 || (dict_count as usize) >= array.len() {
-            return Ok(None);
-        }
 
         let values = build_dictionary_values(array.data(), wd, array.dtype())?;
         let casted_values = values.cast(dtype.clone())?;

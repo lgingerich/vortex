@@ -41,15 +41,15 @@ impl FilterKernel for Frse {
             Mask::Values(values) => {
                 let block = array.data().block()?;
                 let true_count = values.true_count();
-                if let Some(wd) = block.as_whole_dictionary() {
-                    let dict_count = wd.dictionary_count();
-                    let dict_len = dict_count as usize;
-                    if dict_count > 0 && true_count > dict_len {
-                        let dict_values = build_dictionary_values(array.data(), wd, array.dtype())?;
-                        let validity = array.array_validity().filter(mask)?;
-                        let codes = filter_whole_dictionary_codes(array, wd, values, validity)?;
-                        return Ok(Some(DictArray::try_new(codes, dict_values)?.into_array()));
-                    }
+                if let Some(dict_len) = block.whole_dictionary_count()
+                    && dict_len > 0
+                    && true_count > dict_len
+                    && let Some(wd) = block.as_whole_dictionary()
+                {
+                    let dict_values = build_dictionary_values(array.data(), wd, array.dtype())?;
+                    let validity = array.array_validity().filter(mask)?;
+                    let codes = filter_whole_dictionary_codes(array, wd, values, validity)?;
+                    return Ok(Some(DictArray::try_new(codes, dict_values)?.into_array()));
                 }
 
                 let mut out_bytes = Vec::new();

@@ -105,13 +105,15 @@ impl ArrayParentReduceRule<Frse> for FrseWholeDictionaryScalarFnPushDownRule {
         }
 
         let block = array.data().block()?;
+        let Some(dict_len) = block.whole_dictionary_count() else {
+            return Ok(None);
+        };
+        if dict_len == 0 || dict_len >= array.len() {
+            return Ok(None);
+        }
         let Some(wd) = block.as_whole_dictionary() else {
             return Ok(None);
         };
-        let dict_count = wd.dictionary_count() as usize;
-        if dict_count == 0 || dict_count >= array.len() {
-            return Ok(None);
-        }
 
         let dict = whole_dictionary_to_dict_array(array, wd)?;
         let values = dict.values();

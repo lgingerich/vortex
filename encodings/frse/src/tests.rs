@@ -1338,3 +1338,189 @@ fn test_whole_dictionary_cached_dict_buffer_shared_across_ops() -> VortexResult<
 
     Ok(())
 }
+
+#[test]
+fn test_like_multi_segment_chaining_parity() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // Build a >128-row corpus crossing 64-row bitmap word boundaries with tricky cases:
+    // reversed order, overlapping segments, underscores, escaped wildcards/backslashes,
+    // case differences, non-ASCII UTF-8, newlines, duplicates, and nulls.
+    let base_rows: Vec<Option<&str>> = vec![
+        Some("customer special requests order"),
+        Some("customer requests special order"),
+        Some("SPECIAL VIP REQUESTS"),
+        Some("special\nrequests"),
+        Some("abc"),
+        Some("abbc"),
+        Some("abXbc"),
+        Some("a_b_c"),
+        Some("axbyc"),
+        Some("a1b--c"),
+        Some("a12b--c"),
+        Some("foo--foo"),
+        Some("foo"),
+        Some("100%_done%"),
+        Some("100XXdoneX"),
+        Some("prefix foo%bar mid baz_"),
+        Some("prefix fooXbar mid bazX"),
+        Some(r"path a\b to c end"),
+        Some("path aXb to c end"),
+        Some("café et données"),
+        Some("CAFÉ ET DONNÉES"),
+        Some("données et café"),
+        Some("special only no second"),
+        Some("only requests here"),
+        None,
+    ];
+    let mut nullable_rows: Vec<Option<String>> = Vec::with_capacity(150);
+    let mut non_null_rows: Vec<String> = Vec::with_capacity(150);
+    for rep in 0..6usize {
+        for (idx, row) in base_rows.iter().enumerate() {
+            match row {
+                Some(s) => {
+                    let v = if rep == 0 {
+                        (*s).to_string()
+                    } else {
+                        format!("{s} #{rep}-{idx}")
+                    };
+                    nullable_rows.push(Some(v.clone()));
+                    non_null_rows.push(v);
+                }
+                None => {
+                    nullable_rows.push(None);
+                    non_null_rows.push(format!("filler-row-{rep}-{idx}"));
+                }
+            }
+        }
+    }
+
+    let raw_non_null = VarBinViewArray::from_iter_str(non_null_rows).into_array();
+    let raw_nullable = VarBinViewArray::from_iter_nullable_str(nullable_rows).into_array();
+
+    let patterns = [
+        ("%special%requests%", false, false),
+        ("%special%requests%", true, false),
+        ("%special%requests%", false, true),
+        ("%special%requests%", true, true),
+        ("%a%b%c%", false, false),
+        ("a%b%c", false, false),
+        ("%a_b%c%", false, false),
+        ("%ab%bc%", false, false),
+        ("%foo%foo%", false, false),
+        ("foo%foo", false, false),
+        (r"%100\%\_done\%", false, false),
+        (r"%foo\%bar%baz\_", false, false),
+        (r"%a\\b%c%", false, false),
+        ("%café%données%", false, false),
+        ("%café%données%", true, false),
+        ("%special%never_present_segment%", false, false),
+        ("%never_present_segment%special%", false, false),
+    ];
+
+    for raw in [raw_non_null, raw_nullable] {
+        for cfg in [
+            CodecConfig::default(),
+            CodecConfig::default().with_whole_dictionary(false),
+        ] {
+            let encoded = frse_compress(&raw, cfg, &mut ctx)?;
+            let n = raw.len();
+            for range in [0..n, 1..n - 1, 63..n - 2] {
+                let enc_slice = encoded.slice(range.clone())?;
+                let raw_slice = raw.slice(range)?;
+                for &(pattern, case_insensitive, negated) in &patterns {
+                    let options = LikeOptions {
+                        negated,
+                        case_insensitive,
+                    };
+                    let pat = ConstantArray::new(pattern, enc_slice.len()).into_array();
+                    let actual =
+                        Like::try_new(enc_slice.clone(), pat.clone(), options)?.into_array();
+                    let expected = Like::try_new(raw_slice.clone(), pat, options)?.into_array();
+                    assert_arrays_eq!(actual, expected, &mut ctx);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_whole_dictionary_sparse_filter_and_take_trusted_parity() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let n_rows = 2048usize;
+    let dict_size = 512usize;
+    let raw = VarBinViewArray::from_iter_nullable_str((0..n_rows).map(|i| {
+        if i % 37 == 0 {
+            None
+        } else {
+            Some(format!(
+                "trusted_dict_entry_{:04}_payload_value",
+                i % dict_size
+            ))
+        }
+    }))
+    .into_array();
+    let encoded = compress_frse(&raw, &mut ctx)?.into_array();
+    // Roundtrip through wire bytes so the block loads via `from_bytes_trusted` with lazy anchors.
+    let fresh = || -> VortexResult<ArrayRef> {
+        let decoded = roundtrip_serde(&encoded)?;
+        assert!(decoded.as_::<Frse>().data().block_if_loaded().is_none());
+        Ok(decoded)
+    };
+
+    // 1. Sparse filter (true_count = 16 <= dict_size = 512): decodes directly to VarBinView
+    // without taking the DictArray path.
+    let arr_filter = fresh()?;
+    let sparse_mask = Mask::from(BitBuffer::from_iter((0..n_rows).map(|i| i % 128 == 7)));
+    assert!(sparse_mask.true_count() <= dict_size);
+    let filtered = FilterArray::try_new(arr_filter.clone(), sparse_mask.clone())?
+        .into_array()
+        .execute::<ArrayRef>(&mut ctx)?;
+    assert!(
+        filtered.is::<VarBinView>(),
+        "sparse filter on WholeDictionary should decode directly to VarBinView"
+    );
+    let expected_filter = FilterArray::try_new(raw.clone(), sparse_mask)?.into_array();
+    assert_arrays_eq!(filtered, expected_filter, &mut ctx);
+    // Nullable WholeDictionary may include an extra empty-string entry for null rows.
+    assert!(
+        matches!(
+            arr_filter.as_::<Frse>().data().block()?.whole_dictionary_count(),
+            Some(c) if c >= dict_size
+        ),
+        "expected WholeDictionary with at least {dict_size} entries"
+    );
+
+    // 2. Sparse take (16 indices <= dict_size = 512), both non-null and nullable indices.
+    let non_null_idx =
+        PrimitiveArray::from_iter((0..16u32).map(|i| (i * 113 + 5) % 2048)).into_array();
+    let nullable_idx = PrimitiveArray::new(
+        Buffer::from_iter((0..16u32).map(|i| (i * 97 + 11) % 2048)),
+        Validity::from_iter((0..16).map(|i| i % 4 != 0)),
+    )
+    .into_array();
+    for indices in [non_null_idx, nullable_idx] {
+        let arr_take = fresh()?;
+        let taken = arr_take
+            .take(indices.clone())?
+            .execute::<ArrayRef>(&mut ctx)?;
+        assert!(
+            taken.is::<VarBinView>(),
+            "sparse take on WholeDictionary should decode directly to VarBinView"
+        );
+        let expected_take = raw.take(indices)?;
+        assert_arrays_eq!(taken, expected_take, &mut ctx);
+    }
+
+    // 3. Sliced cast where slice.len() <= dict_size rejects early without dict pushdown.
+    let arr_cast = fresh()?;
+    let small_slice = arr_cast.slice(10..42)?.optimize_ctx(&SESSION)?;
+    let casted = small_slice
+        .cast(DType::Utf8(Nullability::Nullable))?
+        .optimize_ctx(&SESSION)?;
+    assert_arrays_eq!(casted, raw.slice(10..42)?, &mut ctx);
+
+    Ok(())
+}

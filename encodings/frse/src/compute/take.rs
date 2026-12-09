@@ -75,19 +75,20 @@ impl TakeExecute for Frse {
         });
 
         let block = array.data().block()?;
-        if let Some(wd) = block.as_whole_dictionary() {
-            let dict_count = wd.dictionary_count();
-            if dict_count > 0 && indices_prim.len() > dict_count as usize {
-                let dict_values = build_dictionary_values(array.data(), wd, &dtype)?;
-                let codes = take_whole_dictionary_codes(
-                    wd,
-                    &row_ids,
-                    valid_positions.as_deref(),
-                    indices_prim.len(),
-                    validity,
-                )?;
-                return Ok(Some(DictArray::try_new(codes, dict_values)?.into_array()));
-            }
+        if let Some(dict_len) = block.whole_dictionary_count()
+            && dict_len > 0
+            && indices_prim.len() > dict_len
+            && let Some(wd) = block.as_whole_dictionary()
+        {
+            let dict_values = build_dictionary_values(array.data(), wd, &dtype)?;
+            let codes = take_whole_dictionary_codes(
+                wd,
+                &row_ids,
+                valid_positions.as_deref(),
+                indices_prim.len(),
+                validity,
+            )?;
+            return Ok(Some(DictArray::try_new(codes, dict_values)?.into_array()));
         }
 
         let mut out_bytes = Vec::new();

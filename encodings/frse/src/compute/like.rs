@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ops::Range;
 use std::sync::Arc;
 
+use frse::FrseBlock;
+use frse::FrseBlockRef;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -81,13 +84,8 @@ impl LikeKernel for Frse {
             Pattern::Contains(literal) => {
                 run_direct_filter(array, DirectOp::Contains(&literal), options, sel_words)?
             }
-            Pattern::Complex(prefilter) => {
-                let op = match &prefilter {
-                    PreFilter::StartsWith(lit) => DirectOp::StartsWith(lit),
-                    PreFilter::EndsWith(lit) => DirectOp::EndsWith(lit),
-                    PreFilter::Contains(lit) => DirectOp::Contains(lit),
-                };
-                let candidates = run_direct_filter(array, op, options, sel_words)?;
+            Pattern::Complex(prefilters) => {
+                let candidates = run_prefilter_chain(array, &prefilters, options, sel_words)?;
                 let surviving = candidates.true_count();
                 if surviving == 0 {
                     BitBuffer::new_unset(array.len())
@@ -155,11 +153,39 @@ impl LikeKernel for Frse {
     }
 }
 
+#[derive(Clone, Copy)]
 enum DirectOp<'a> {
     Equals(&'a [u8]),
     StartsWith(&'a [u8]),
     EndsWith(&'a [u8]),
     Contains(&'a [u8]),
+}
+
+fn run_block_filter(
+    block: &FrseBlock,
+    op: DirectOp<'_>,
+    options: LikeOptions,
+    sel_words: Option<&[u64]>,
+    words: &mut Vec<u64>,
+) -> VortexResult<()> {
+    let filter = block.filter().with_optional_selection_mask(sel_words);
+    let res = if options.case_insensitive {
+        let filter = filter.ignore_ascii_case();
+        match op {
+            DirectOp::Equals(lit) => filter.eq(lit, words),
+            DirectOp::StartsWith(lit) => filter.starts_with(lit, words),
+            DirectOp::EndsWith(lit) => filter.ends_with(lit, words),
+            DirectOp::Contains(lit) => filter.contains(lit, words),
+        }
+    } else {
+        match op {
+            DirectOp::Equals(lit) => filter.eq(lit, words),
+            DirectOp::StartsWith(lit) => filter.starts_with(lit, words),
+            DirectOp::EndsWith(lit) => filter.ends_with(lit, words),
+            DirectOp::Contains(lit) => filter.contains(lit, words),
+        }
+    };
+    res.map_err(|e| vortex_err!("FRSE like filter failed: {e}"))
 }
 
 fn run_direct_filter(
@@ -177,11 +203,10 @@ fn run_direct_filter(
                 |r| r.might_contain_prefix(lit),
                 |b| b.prune().might_contain_prefix(lit),
             )?,
-            DirectOp::Contains(lit) => array.data().block_unless_pruned(
+            DirectOp::EndsWith(lit) | DirectOp::Contains(lit) => array.data().block_unless_pruned(
                 |r| r.might_contain_substring(lit),
                 |b| b.prune().might_contain_substring(lit),
             )?,
-            DirectOp::EndsWith(_) => Some(array.data().block()?),
         }
     } else {
         Some(array.data().block()?)
@@ -192,25 +217,111 @@ fn run_direct_filter(
     };
 
     let mut words = Vec::new();
-    let filter = block.filter().with_optional_selection_mask(sel_words);
-    let res = if options.case_insensitive {
-        let filter = filter.ignore_ascii_case();
-        match op {
-            DirectOp::Equals(lit) => filter.eq(lit, &mut words),
-            DirectOp::StartsWith(lit) => filter.starts_with(lit, &mut words),
-            DirectOp::EndsWith(lit) => filter.ends_with(lit, &mut words),
-            DirectOp::Contains(lit) => filter.contains(lit, &mut words),
-        }
-    } else {
-        match op {
-            DirectOp::Equals(lit) => filter.eq(lit, &mut words),
-            DirectOp::StartsWith(lit) => filter.starts_with(lit, &mut words),
-            DirectOp::EndsWith(lit) => filter.ends_with(lit, &mut words),
-            DirectOp::Contains(lit) => filter.contains(lit, &mut words),
-        }
-    };
-    res.map_err(|e| vortex_err!("FRSE like filter failed: {e}"))?;
+    run_block_filter(block, op, options, sel_words, &mut words)?;
     Ok(bitmap_to_bit_buffer(array, words))
+}
+
+/// Build a block-level selection bitmap with bits set strictly in `range`.
+fn slice_mask_words(unsliced_n_rows: usize, range: Range<usize>) -> Vec<u64> {
+    let word_count = unsliced_n_rows.div_ceil(64);
+    let mut words = vec![0u64; word_count];
+    if range.start >= range.end {
+        return words;
+    }
+    let start_word = range.start / 64;
+    let start_bit = range.start % 64;
+    let end_word = (range.end - 1) / 64;
+    let end_bit = (range.end - 1) % 64;
+
+    if start_word == end_word {
+        let width = end_bit - start_bit + 1;
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << width) - 1) << start_bit
+        };
+        words[start_word] = mask;
+    } else {
+        words[start_word] = u64::MAX << start_bit;
+        for w in &mut words[start_word + 1..end_word] {
+            *w = u64::MAX;
+        }
+        let end_mask = if end_bit == 63 {
+            u64::MAX
+        } else {
+            (1u64 << (end_bit + 1)) - 1
+        };
+        words[end_word] = end_mask;
+    }
+    words
+}
+
+fn prefilter_might_match_ref(pf: &PreFilter, r: &FrseBlockRef<'_>) -> bool {
+    match pf {
+        PreFilter::StartsWith(lit) => r.might_contain_prefix(lit),
+        PreFilter::EndsWith(lit) | PreFilter::Contains(lit) => r.might_contain_substring(lit),
+    }
+}
+
+fn prefilter_might_match_block(pf: &PreFilter, b: &FrseBlock) -> bool {
+    let pruner = b.prune();
+    match pf {
+        PreFilter::StartsWith(lit) => pruner.might_contain_prefix(lit),
+        PreFilter::EndsWith(lit) | PreFilter::Contains(lit) => pruner.might_contain_substring(lit),
+    }
+}
+
+/// Chain compressed-domain FRSE filters across all necessary literal segments of a complex
+/// LIKE pattern, passing each stage's surviving row bitmap as the next stage's selection mask
+/// and short-circuiting as soon as 0 rows survive.
+fn run_prefilter_chain(
+    array: ArrayView<'_, Frse>,
+    prefilters: &[PreFilter],
+    options: LikeOptions,
+    sel_words: Option<&[u64]>,
+) -> VortexResult<BitBuffer> {
+    let block = if !options.case_insensitive {
+        array.data().block_unless_pruned(
+            |r| prefilters.iter().all(|pf| prefilter_might_match_ref(pf, r)),
+            |b| {
+                prefilters
+                    .iter()
+                    .all(|pf| prefilter_might_match_block(pf, b))
+            },
+        )?
+    } else {
+        Some(array.data().block()?)
+    };
+
+    let Some(block) = block else {
+        return Ok(BitBuffer::new_unset(array.len()));
+    };
+
+    // Restrict sliced arrays to their logical range when no upstream selection mask is present,
+    // so every filter stage skips mini-blocks outside the slice and zero-word short-circuiting is
+    // exact for the slice.
+    let slice_mask = (sel_words.is_none() && !array.data().is_unsliced())
+        .then(|| slice_mask_words(array.data().unsliced_n_rows(), array.data().slice_range()));
+
+    let mut current_words = Vec::new();
+    let mut next_words = Vec::new();
+    let mut has_current = false;
+
+    for pf in prefilters {
+        let mask = if has_current {
+            Some(current_words.as_slice())
+        } else {
+            sel_words.or(slice_mask.as_deref())
+        };
+        run_block_filter(block, pf.as_direct_op(), options, mask, &mut next_words)?;
+        if next_words.iter().all(|&w| w == 0) {
+            return Ok(BitBuffer::new_unset(array.len()));
+        }
+        std::mem::swap(&mut current_words, &mut next_words);
+        has_current = true;
+    }
+
+    Ok(bitmap_to_bit_buffer(array, current_words))
 }
 
 /// Guaranteed necessary literal condition extracted from a multi-wildcard or `_` LIKE pattern.
@@ -222,15 +333,27 @@ enum PreFilter {
 }
 
 impl PreFilter {
-    fn is_ascii(&self) -> bool {
+    fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::StartsWith(lit) | Self::EndsWith(lit) | Self::Contains(lit) => lit.is_ascii(),
+            Self::StartsWith(lit) | Self::EndsWith(lit) | Self::Contains(lit) => lit,
         }
+    }
+
+    fn as_direct_op(&self) -> DirectOp<'_> {
+        match self {
+            Self::StartsWith(lit) => DirectOp::StartsWith(lit),
+            Self::EndsWith(lit) => DirectOp::EndsWith(lit),
+            Self::Contains(lit) => DirectOp::Contains(lit),
+        }
+    }
+
+    fn is_ascii(&self) -> bool {
+        self.as_bytes().is_ascii()
     }
 }
 
 /// SQL LIKE patterns answered directly by FRSE's compressed-domain filters or accelerated
-/// via a literal-segment compressed-domain pre-filter.
+/// via a chained sequence of literal-segment compressed-domain pre-filters.
 #[derive(Debug, PartialEq, Eq)]
 enum Pattern {
     /// Only `%`: every non-null value matches.
@@ -243,8 +366,8 @@ enum Pattern {
     EndsWith(Vec<u8>),
     /// `%literal%`.
     Contains(Vec<u8>),
-    /// Multi-wildcard or `_` pattern with a guaranteed necessary literal pre-filter.
-    Complex(PreFilter),
+    /// Multi-wildcard or `_` pattern with one or more ordered necessary literal pre-filters.
+    Complex(Vec<PreFilter>),
 }
 
 impl Pattern {
@@ -255,7 +378,7 @@ impl Pattern {
             | Self::StartsWith(lit)
             | Self::EndsWith(lit)
             | Self::Contains(lit) => lit.is_ascii(),
-            Self::Complex(prefilter) => prefilter.is_ascii(),
+            Self::Complex(prefilters) => prefilters.iter().all(PreFilter::is_ascii),
         }
     }
 
@@ -263,8 +386,9 @@ impl Pattern {
     /// character, `\` escapes the next byte).
     ///
     /// Returns direct variants for single-literal patterns (`%`, `lit`, `lit%`, `%lit`, `%lit%`),
-    /// `Complex(prefilter)` for multi-wildcard / `_` patterns with at least one non-empty literal
-    /// segment, and `None` when no literal segment exists (e.g. `_`, `%_%`).
+    /// `Complex(prefilters)` for multi-wildcard / `_` patterns with at least one non-empty literal
+    /// segment (ordered anchored prefix/suffix first, then longest `Contains` segments), and `None`
+    /// when no literal segment exists (e.g. `_`, `%_%`).
     fn parse(pattern: &[u8]) -> Option<Self> {
         let mut current = Vec::new();
         let mut segments: Vec<Vec<u8>> = Vec::new();
@@ -326,24 +450,148 @@ impl Pattern {
             return None;
         }
 
-        let longest_len = segments.iter().map(Vec::len).max().unwrap_or(0);
-        if !leading_wildcard
-            && let Some(first) = segments.first()
-            && (first.len() >= 2 || first.len() == longest_len)
-        {
-            return Some(Self::Complex(PreFilter::StartsWith(first.clone())));
+        let mut prefilters = Vec::with_capacity(segments.len());
+        let mut middle_start = 0usize;
+        let mut middle_end = segments.len();
+
+        if !leading_wildcard {
+            prefilters.push(PreFilter::StartsWith(std::mem::take(&mut segments[0])));
+            middle_start = 1;
         }
-        if !trailing_wildcard
-            && let Some(last) = segments.last()
-            && last.len() >= 2
-            && last.len() == longest_len
-        {
-            return Some(Self::Complex(PreFilter::EndsWith(last.clone())));
+        if !trailing_wildcard && middle_end > middle_start {
+            middle_end -= 1;
+            prefilters.push(PreFilter::EndsWith(std::mem::take(
+                &mut segments[middle_end],
+            )));
         }
-        let longest = segments
-            .into_iter()
-            .max_by_key(Vec::len)
-            .unwrap_or_default();
-        Some(Self::Complex(PreFilter::Contains(longest)))
+
+        let mut contains: Vec<Vec<u8>> = Vec::with_capacity(middle_end - middle_start);
+        for seg in &mut segments[middle_start..middle_end] {
+            let lit = std::mem::take(seg);
+            // Skip duplicate `Contains` literals and literals already implied by an anchored
+            // `StartsWith` or `EndsWith` of the exact same bytes.
+            let already_covered = prefilters.iter().any(|pf| pf.as_bytes() == lit.as_slice())
+                || contains.iter().any(|existing| existing == &lit);
+            if !already_covered {
+                contains.push(lit);
+            }
+        }
+        // Evaluate longest `Contains` segments first for maximum pruning selectivity.
+        contains.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        prefilters.extend(contains.into_iter().map(PreFilter::Contains));
+
+        Some(Self::Complex(prefilters))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pattern_parse_direct_and_multi_segment() {
+        assert_eq!(Pattern::parse(b""), Some(Pattern::Equals(vec![])));
+        assert_eq!(Pattern::parse(b"%"), Some(Pattern::Any));
+        assert_eq!(Pattern::parse(b"%%%"), Some(Pattern::Any));
+        assert_eq!(Pattern::parse(b"_"), None);
+        assert_eq!(Pattern::parse(b"%_%"), None);
+        assert_eq!(
+            Pattern::parse(b"abc"),
+            Some(Pattern::Equals(b"abc".to_vec()))
+        );
+        assert_eq!(
+            Pattern::parse(b"abc%"),
+            Some(Pattern::StartsWith(b"abc".to_vec()))
+        );
+        assert_eq!(
+            Pattern::parse(b"%abc"),
+            Some(Pattern::EndsWith(b"abc".to_vec()))
+        );
+        assert_eq!(
+            Pattern::parse(b"%abc%"),
+            Some(Pattern::Contains(b"abc".to_vec()))
+        );
+
+        // Multi-segment unanchored: longest Contains first.
+        assert_eq!(
+            Pattern::parse(b"%special%requests%"),
+            Some(Pattern::Complex(vec![
+                PreFilter::Contains(b"requests".to_vec()),
+                PreFilter::Contains(b"special".to_vec()),
+            ]))
+        );
+
+        // Anchored start + end + middle segments sorted by descending length.
+        assert_eq!(
+            Pattern::parse(b"pre%x%middle%suf"),
+            Some(Pattern::Complex(vec![
+                PreFilter::StartsWith(b"pre".to_vec()),
+                PreFilter::EndsWith(b"suf".to_vec()),
+                PreFilter::Contains(b"middle".to_vec()),
+                PreFilter::Contains(b"x".to_vec()),
+            ]))
+        );
+
+        // Underscore + multi-segment.
+        assert_eq!(
+            Pattern::parse(b"%a_bb%ccc%"),
+            Some(Pattern::Complex(vec![
+                PreFilter::Contains(b"ccc".to_vec()),
+                PreFilter::Contains(b"bb".to_vec()),
+                PreFilter::Contains(b"a".to_vec()),
+            ]))
+        );
+
+        // Deduplication of redundant Contains segments, while keeping distinct StartsWith/EndsWith.
+        assert_eq!(
+            Pattern::parse(b"%foo%foo%"),
+            Some(Pattern::Complex(vec![PreFilter::Contains(b"foo".to_vec())]))
+        );
+        assert_eq!(
+            Pattern::parse(b"foo%foo%"),
+            Some(Pattern::Complex(vec![PreFilter::StartsWith(
+                b"foo".to_vec()
+            )]))
+        );
+        assert_eq!(
+            Pattern::parse(b"foo%foo"),
+            Some(Pattern::Complex(vec![
+                PreFilter::StartsWith(b"foo".to_vec()),
+                PreFilter::EndsWith(b"foo".to_vec()),
+            ]))
+        );
+
+        // Escaped wildcards and backslashes.
+        assert_eq!(
+            Pattern::parse(br"%100\%\_done\%"),
+            Some(Pattern::EndsWith(b"100%_done%".to_vec()))
+        );
+        assert_eq!(
+            Pattern::parse(br"%foo\%bar%baz\_"),
+            Some(Pattern::Complex(vec![
+                PreFilter::EndsWith(b"baz_".to_vec()),
+                PreFilter::Contains(b"foo%bar".to_vec()),
+            ]))
+        );
+        assert_eq!(
+            Pattern::parse(br"%a\\b%c%"),
+            Some(Pattern::Complex(vec![
+                PreFilter::Contains(br"a\b".to_vec()),
+                PreFilter::Contains(b"c".to_vec()),
+            ]))
+        );
+    }
+
+    #[test]
+    fn test_slice_mask_words_boundaries() {
+        assert_eq!(slice_mask_words(64, 0..64), vec![u64::MAX]);
+        assert_eq!(slice_mask_words(64, 5..5), vec![0]);
+        assert_eq!(slice_mask_words(64, 10..20), vec![((1u64 << 10) - 1) << 10]);
+        assert_eq!(slice_mask_words(128, 63..65), vec![1u64 << 63, 1u64]);
+        assert_eq!(slice_mask_words(128, 0..128), vec![u64::MAX, u64::MAX]);
+        assert_eq!(
+            slice_mask_words(192, 64..130),
+            vec![0, u64::MAX, (1u64 << 2) - 1]
+        );
     }
 }

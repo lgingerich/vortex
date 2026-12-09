@@ -20,8 +20,7 @@ use vortex_mask::Mask;
 use crate::Frse;
 use crate::FrseArrayExt;
 use crate::whole_dictionary::build_dictionary_values;
-use crate::whole_dictionary::ids_to_codes_array;
-use crate::whole_dictionary::unpack_slice_ids;
+use crate::whole_dictionary::filter_whole_dictionary_codes;
 
 impl FilterKernel for Frse {
     fn filter(
@@ -46,29 +45,9 @@ impl FilterKernel for Frse {
                     let dict_count = wd.dictionary_count();
                     let dict_len = dict_count as usize;
                     if dict_count > 0 && true_count > dict_len {
-                        let filtered_ids = if true_count.saturating_mul(4) >= array.len() {
-                            let all_ids = unpack_slice_ids(array, wd)?;
-                            let mut out = Vec::with_capacity(true_count);
-                            for &(start, end) in values.slices() {
-                                out.extend_from_slice(&all_ids[start..end]);
-                            }
-                            out
-                        } else {
-                            let slice_start = array.data().slice_start();
-                            let mut out = Vec::with_capacity(true_count);
-                            for &idx in values.indices() {
-                                let row_id = u32::try_from(slice_start + idx)
-                                    .map_err(|_| vortex_err!("FRSE filter row_id overflows u32"))?;
-                                let id = wd.id_at(row_id).map_err(|e| {
-                                    vortex_err!("FRSE WholeDictionary id_at failed: {e}")
-                                })?;
-                                out.push(id);
-                            }
-                            out
-                        };
-                        let dict_values = build_dictionary_values(wd, array.dtype())?;
+                        let dict_values = build_dictionary_values(array.data(), wd, array.dtype())?;
                         let validity = array.array_validity().filter(mask)?;
-                        let codes = ids_to_codes_array(filtered_ids, dict_count, validity);
+                        let codes = filter_whole_dictionary_codes(array, wd, values, validity)?;
                         return Ok(Some(DictArray::try_new(codes, dict_values)?.into_array()));
                     }
                 }

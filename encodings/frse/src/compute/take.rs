@@ -24,7 +24,7 @@ use vortex_mask::Mask;
 use crate::Frse;
 use crate::FrseArrayExt;
 use crate::whole_dictionary::build_dictionary_values;
-use crate::whole_dictionary::ids_to_codes_array;
+use crate::whole_dictionary::take_whole_dictionary_codes;
 
 impl TakeExecute for Frse {
     fn take(
@@ -78,29 +78,14 @@ impl TakeExecute for Frse {
         if let Some(wd) = block.as_whole_dictionary() {
             let dict_count = wd.dictionary_count();
             if dict_count > 0 && indices_prim.len() > dict_count as usize {
-                let taken_ids = match valid_positions {
-                    None => {
-                        let mut ids = Vec::with_capacity(row_ids.len());
-                        for &row_id in &row_ids {
-                            let id = wd.id_at(row_id).map_err(|e| {
-                                vortex_err!("FRSE WholeDictionary id_at failed: {e}")
-                            })?;
-                            ids.push(id);
-                        }
-                        ids
-                    }
-                    Some(positions) => {
-                        let mut ids = vec![0u32; indices_prim.len()];
-                        for (k, &pos) in positions.iter().enumerate() {
-                            ids[pos] = wd.id_at(row_ids[k]).map_err(|e| {
-                                vortex_err!("FRSE WholeDictionary id_at failed: {e}")
-                            })?;
-                        }
-                        ids
-                    }
-                };
-                let dict_values = build_dictionary_values(wd, &dtype)?;
-                let codes = ids_to_codes_array(taken_ids, dict_count, validity);
+                let dict_values = build_dictionary_values(array.data(), wd, &dtype)?;
+                let codes = take_whole_dictionary_codes(
+                    wd,
+                    &row_ids,
+                    valid_positions.as_deref(),
+                    indices_prim.len(),
+                    validity,
+                )?;
                 return Ok(Some(DictArray::try_new(codes, dict_values)?.into_array()));
             }
         }

@@ -1222,3 +1222,119 @@ fn test_whole_dictionary_zero_expansion_canonical() -> VortexResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_whole_dictionary_cached_dict_buffer_shared_across_ops() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // 2500 rows (> 2 * UNPACK_CHUNK_LEN) with long (>12 byte) strings so dictionary buffers are
+    // non-empty and chunked unpacking crosses multiple 1024-row chunk boundaries.
+    let n = 2500usize;
+    let utf8_raw = VarBinViewArray::from_iter_nullable_str((0..n).map(|i| {
+        if i % 11 == 0 {
+            None
+        } else {
+            Some(format!("dictionary_entry_payload_{:03}", i % 19))
+        }
+    }))
+    .into_array();
+    let binary_raw = VarBinViewArray::from_iter_nullable_bin((0..n).map(|i| {
+        if i % 13 == 0 {
+            None
+        } else {
+            Some(format!("binary_payload_value_{:03}", i % 23).into_bytes())
+        }
+    }))
+    .into_array();
+
+    for raw in [utf8_raw, binary_raw] {
+        let encoded = compress_frse(&raw, &mut ctx)?;
+        assert!(encoded.data().block()?.as_whole_dictionary().is_some());
+        let encoded_arr = encoded.into_array();
+
+        // First canonicalization populates the cached dictionary buffer.
+        let canon1 = encoded_arr.clone().execute::<VarBinViewArray>(&mut ctx)?;
+        assert_arrays_eq!(canon1.clone().into_array(), raw, &mut ctx);
+        let base_ptr = canon1.data_buffers()[0].as_host().as_ptr();
+
+        // Second canonicalization on a slice crossing chunk boundaries shares the exact buffer.
+        let slice_range = 300..2350;
+        let enc_slice = encoded_arr
+            .slice(slice_range.clone())?
+            .optimize_ctx(&SESSION)?;
+        let raw_slice = raw.slice(slice_range.clone())?;
+        let canon2 = enc_slice.clone().execute::<VarBinViewArray>(&mut ctx)?;
+        assert_arrays_eq!(canon2.clone().into_array(), raw_slice, &mut ctx);
+        assert_eq!(canon2.data_buffers()[0].as_host().as_ptr(), base_ptr);
+
+        // Filter (dense >= 25%, with both alternating bits and a skipped middle chunk) shares the
+        // exact same dictionary ByteBuffer.
+        let dense_mask = Mask::from(BitBuffer::from_iter((0..slice_range.len()).map(|i| {
+            if (700..1800).contains(&i) {
+                false
+            } else {
+                i % 2 == 0
+            }
+        })));
+        let filtered_dense = FilterArray::try_new(enc_slice.clone(), dense_mask.clone())?
+            .into_array()
+            .execute::<ArrayRef>(&mut ctx)?;
+        assert!(filtered_dense.is::<Dict>());
+        let dense_values = filtered_dense
+            .as_::<Dict>()
+            .values()
+            .clone()
+            .execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(dense_values.data_buffers()[0].as_host().as_ptr(), base_ptr);
+        let expected_dense = FilterArray::try_new(raw_slice.clone(), dense_mask)?.into_array();
+        assert_arrays_eq!(filtered_dense, expected_dense, &mut ctx);
+
+        // Filter (sparse < 25%, still > dict_count) also shares the exact same dictionary buffer.
+        let sparse_mask = Mask::from(BitBuffer::from_iter(
+            (0..slice_range.len()).map(|i| i % 20 == 0),
+        ));
+        let filtered_sparse = FilterArray::try_new(enc_slice.clone(), sparse_mask.clone())?
+            .into_array()
+            .execute::<ArrayRef>(&mut ctx)?;
+        assert!(filtered_sparse.is::<Dict>());
+        let sparse_values = filtered_sparse
+            .as_::<Dict>()
+            .values()
+            .clone()
+            .execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(sparse_values.data_buffers()[0].as_host().as_ptr(), base_ptr);
+        let expected_sparse = FilterArray::try_new(raw_slice.clone(), sparse_mask)?.into_array();
+        assert_arrays_eq!(filtered_sparse, expected_sparse, &mut ctx);
+
+        // Take (> dict_count) on the slice also shares the exact same dictionary buffer.
+        let slice_len =
+            u32::try_from(slice_range.len()).map_err(|_| vortex_err!("slice_len overflows u32"))?;
+        let take_indices = PrimitiveArray::new(
+            Buffer::from_iter((0..64u32).map(|i| (i * 29) % slice_len)),
+            Validity::from_iter((0..64).map(|i| i % 5 != 0)),
+        )
+        .into_array();
+        let taken = enc_slice
+            .take(take_indices.clone())?
+            .execute::<ArrayRef>(&mut ctx)?;
+        assert!(taken.is::<Dict>());
+        let taken_values = taken
+            .as_::<Dict>()
+            .values()
+            .clone()
+            .execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(taken_values.data_buffers()[0].as_host().as_ptr(), base_ptr);
+        let expected_taken = raw_slice.take(take_indices)?;
+        assert_arrays_eq!(taken, expected_taken, &mut ctx);
+
+        // Nullability-preserving cast (via FrseData::clone) also shares the cached dictionary buffer.
+        let casted = encoded_arr
+            .cast(encoded_arr.dtype().as_nullable())?
+            .optimize_ctx(&SESSION)?;
+        let canon_cast = casted.execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(canon_cast.data_buffers()[0].as_host().as_ptr(), base_ptr);
+        assert_arrays_eq!(canon_cast.into_array(), raw, &mut ctx);
+    }
+
+    Ok(())
+}

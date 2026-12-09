@@ -16,8 +16,7 @@ use vortex_error::VortexResult;
 
 use crate::Frse;
 use crate::whole_dictionary::build_dictionary_values;
-use crate::whole_dictionary::ids_to_codes_array;
-use crate::whole_dictionary::unpack_slice_ids;
+use crate::whole_dictionary::unpack_slice_codes;
 
 fn can_zero_copy_cast(src: &DType, dst: &DType) -> bool {
     src.eq_ignore_nullability(dst)
@@ -61,15 +60,14 @@ impl CastReduce for Frse {
             return Ok(None);
         }
 
-        let values = build_dictionary_values(wd, array.dtype())?;
+        let values = build_dictionary_values(array.data(), wd, array.dtype())?;
         let casted_values = values.cast(dtype.clone())?;
-        let ids = unpack_slice_ids(array, wd)?;
         let codes_validity = if dtype.is_nullable() {
             validity
         } else {
             Validity::NonNullable
         };
-        let codes = ids_to_codes_array(ids, dict_count, codes_validity);
+        let codes = unpack_slice_codes(array, wd, codes_validity)?;
         Ok(Some(DictArray::try_new(codes, casted_values)?.into_array()))
     }
 }

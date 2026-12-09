@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use frse::FrseBlock;
 use frse::FrseBlockRef;
 use frse::ReadOptions;
+use frse::WholeDictionaryExport;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayHash;
@@ -49,6 +50,7 @@ use vortex_session::registry::CachedId;
 
 use crate::canonical::canonicalize_frse;
 use crate::canonical::decode_frse_slice;
+use crate::whole_dictionary::CachedDictViews;
 
 mod plugin;
 
@@ -92,6 +94,9 @@ pub struct FrseData {
     slice_stop: usize,
     /// Lazily deserialized and validated [`FrseBlock`].
     block: Arc<OnceLock<Arc<FrseBlock>>>,
+    /// Lazily built dictionary buffers and [`BinaryView`](vortex_array::arrays::varbinview::build_views::BinaryView)s
+    /// for `WholeDictionary` blocks, shared across slices and casts.
+    dict_views: Arc<OnceLock<CachedDictViews>>,
 }
 
 impl FrseData {
@@ -112,6 +117,7 @@ impl FrseData {
             slice_start,
             slice_stop,
             block: Arc::new(OnceLock::new()),
+            dict_views: Arc::new(OnceLock::new()),
         })
     }
 
@@ -125,6 +131,7 @@ impl FrseData {
             slice_start: 0,
             slice_stop: unsliced_n_rows,
             block: Arc::new(OnceLock::from(Arc::new(block))),
+            dict_views: Arc::new(OnceLock::new()),
         }
     }
 
@@ -143,6 +150,7 @@ impl FrseData {
             slice_start: self.slice_start + range.start,
             slice_stop: self.slice_start + range.end,
             block: Arc::clone(&self.block),
+            dict_views: Arc::clone(&self.dict_views),
         })
     }
 
@@ -184,6 +192,21 @@ impl FrseData {
     /// Return the already-memoized [`FrseBlock`] without triggering a parse.
     pub(crate) fn block_if_loaded(&self) -> Option<&Arc<FrseBlock>> {
         self.block.get()
+    }
+
+    /// Borrow the memoized dictionary buffers and views for a `WholeDictionary` block,
+    /// building them once on first access.
+    pub(crate) fn dict_views(
+        &self,
+        wd: WholeDictionaryExport<'_>,
+    ) -> VortexResult<&CachedDictViews> {
+        vortex_ensure!(
+            wd.dictionary_count() > 0,
+            "WholeDictionaryExport must have at least one entry"
+        );
+        Ok(self
+            .dict_views
+            .get_or_init(|| CachedDictViews::from_whole_dictionary(wd)))
     }
 
     /// Borrow the memoized [`FrseBlock`], materializing from `block_ref` (skipping redundant
@@ -459,8 +482,9 @@ impl VTable for Frse {
         vortex_ensure_eq!(buffers.len(), 1);
         let mut data = array.data().clone();
         data.wire_bytes = buffers[0].clone();
-        // Drop cached block since the replacement buffer may differ.
+        // Drop cached block and dictionary views since the replacement buffer may differ.
         data.block = Arc::new(OnceLock::new());
+        data.dict_views = Arc::new(OnceLock::new());
         Ok(ArrayParts::new(
             self.clone(),
             array.dtype().clone(),

@@ -168,7 +168,10 @@ fn run_block_filter(
     sel_words: Option<&[u64]>,
     words: &mut Vec<u64>,
 ) -> VortexResult<()> {
-    let filter = block.filter().with_optional_selection_mask(sel_words);
+    let mut filter = block.filter();
+    if let Some(sel) = sel_words {
+        filter = filter.with_selection_mask(sel);
+    }
     let res = if options.case_insensitive {
         let filter = filter.ignore_ascii_case();
         match op {

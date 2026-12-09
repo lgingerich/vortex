@@ -95,7 +95,10 @@ impl CompareKernel for Frse {
         };
 
         let mut words = Vec::new();
-        let filter = block.filter().with_optional_selection_mask(sel_words);
+        let mut filter = block.filter();
+        if let Some(sel) = sel_words {
+            filter = filter.with_selection_mask(sel);
+        }
         let res = match operator {
             CompareOperator::Eq => filter.eq(&needle, &mut words),
             CompareOperator::NotEq => filter.ne(&needle, &mut words),

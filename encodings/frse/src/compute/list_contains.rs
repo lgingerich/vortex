@@ -124,9 +124,11 @@ impl ListContainsElementKernel for Frse {
         };
 
         let mut words = Vec::new();
-        block
-            .filter()
-            .with_optional_selection_mask(sel_words)
+        let mut filter = block.filter();
+        if let Some(sel) = sel_words {
+            filter = filter.with_selection_mask(sel);
+        }
+        filter
             .in_values(&needle_slices, &mut words)
             .map_err(|e| vortex_err!("FRSE in_values filter failed: {e}"))?;
         let bits = bitmap_to_bit_buffer(element, words);

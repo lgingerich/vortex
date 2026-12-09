@@ -19,6 +19,7 @@ use vortex_array::ProbeState;
 use vortex_array::RepeatedArrayProbe;
 use vortex_array::VTable;
 use vortex_array::ValidityVTable;
+use vortex_array::arrays::dict::TakeExecute;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -30,8 +31,13 @@ use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
 
 use crate::arrays::shared::SharedArrayExt;
+use crate::arrays::shared::SharedArraySlotsExt;
 use crate::arrays::shared::SharedData;
 use crate::arrays::shared::SharedSlots;
+
+/// Delegate take directly to `source` without populating the shared cache when taking fewer than
+/// one fourth of the array's elements.
+const SPARSE_TAKE_DENOMINATOR: usize = 4;
 
 /// A [`Shared`]-encoded Vortex array.
 pub type SharedArray = Array<Shared>;
@@ -147,5 +153,24 @@ impl OperationsVTable<Shared> for Shared {
 impl ValidityVTable<Shared> for Shared {
     fn validity(array: ArrayView<'_, Shared>) -> VortexResult<Validity> {
         array.current_array_ref().validity()
+    }
+}
+
+impl TakeExecute for Shared {
+    fn take(
+        array: ArrayView<'_, Self>,
+        indices: &ArrayRef,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if let Some(cached) = array.data().cached_result() {
+            let cached = cached.clone()?;
+            return Ok(Some(cached.take(indices.clone())?));
+        }
+
+        if indices.len().saturating_mul(SPARSE_TAKE_DENOMINATOR) < array.len() {
+            return Ok(Some(array.source().take(indices.clone())?));
+        }
+
+        Ok(None)
     }
 }

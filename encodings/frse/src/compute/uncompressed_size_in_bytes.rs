@@ -44,43 +44,33 @@ impl DynAggregateKernel for FrseUncompressedSizeKernel {
 }
 
 fn uncompressed_size(frse: ArrayView<'_, Frse>, ctx: &mut ExecutionCtx) -> VortexResult<u64> {
+    const CHUNK: usize = 1024;
+
     let len = frse.len();
     let validity = frse.validity()?.execute_mask(len, ctx)?;
-    let block = frse.data().block()?;
-    let rows = block.rows();
     let slice_start = frse.data().slice_start();
 
     let mut data_bytes: usize = 0;
     match &validity {
         Mask::AllTrue(_) => {
-            for i in 0..len {
-                let row_id = u32::try_from(slice_start + i)
-                    .map_err(|_| vortex_err!("FRSE row_id overflows u32"))?;
-                let byte_len = rows
-                    .byte_len(row_id)
-                    .map_err(|e| vortex_err!("FRSE byte_len failed: {e}"))?
-                    as usize;
-                if byte_len > BinaryView::MAX_INLINED_SIZE {
-                    data_bytes = data_bytes
-                        .checked_add(byte_len)
-                        .ok_or_else(|| vortex_err!("FRSE uncompressed size overflowed"))?;
-                }
+            if len > 0 {
+                let block = frse.data().block()?;
+                let mut lengths = [0u32; CHUNK];
+                accumulate_range_bytes(block, slice_start, 0..len, &mut lengths, &mut data_bytes)?;
             }
         }
         Mask::AllFalse(_) => {}
         Mask::Values(values) => {
-            for &i in values.indices() {
-                let row_id = u32::try_from(slice_start + i)
-                    .map_err(|_| vortex_err!("FRSE row_id overflows u32"))?;
-                let byte_len = rows
-                    .byte_len(row_id)
-                    .map_err(|e| vortex_err!("FRSE byte_len failed: {e}"))?
-                    as usize;
-                if byte_len > BinaryView::MAX_INLINED_SIZE {
-                    data_bytes = data_bytes
-                        .checked_add(byte_len)
-                        .ok_or_else(|| vortex_err!("FRSE uncompressed size overflowed"))?;
-                }
+            let block = frse.data().block()?;
+            let mut lengths = [0u32; CHUNK];
+            for &(start, end) in values.slices() {
+                accumulate_range_bytes(
+                    block,
+                    slice_start,
+                    start..end,
+                    &mut lengths,
+                    &mut data_bytes,
+                )?;
             }
         }
     }
@@ -90,6 +80,37 @@ fn uncompressed_size(frse: ArrayView<'_, Frse>, ctx: &mut ExecutionCtx) -> Vorte
         .and_then(|size| u64::try_from(size).ok())
         .and_then(|size| size.checked_add(validity_size(validity)))
         .ok_or_else(|| vortex_err!("FRSE uncompressed size overflowed"))
+}
+
+fn accumulate_range_bytes(
+    block: &frse::FrseBlock,
+    slice_start: usize,
+    range: std::ops::Range<usize>,
+    buf: &mut [u32],
+    data_bytes: &mut usize,
+) -> VortexResult<()> {
+    let rows = block.rows();
+    let chunk_cap = buf.len();
+    let mut pos = range.start;
+    while pos < range.end {
+        let chunk_len = (range.end - pos).min(chunk_cap);
+        let block_start = u32::try_from(slice_start + pos)
+            .map_err(|_| vortex_err!("FRSE row_id overflows u32"))?;
+        let block_end = u32::try_from(slice_start + pos + chunk_len)
+            .map_err(|_| vortex_err!("FRSE row_id overflows u32"))?;
+        rows.byte_lengths_range(block_start..block_end, &mut buf[..chunk_len])
+            .map_err(|e| vortex_err!("FRSE byte_lengths_range failed: {e}"))?;
+        for &byte_len in &buf[..chunk_len] {
+            let byte_len = byte_len as usize;
+            if byte_len > BinaryView::MAX_INLINED_SIZE {
+                *data_bytes = data_bytes
+                    .checked_add(byte_len)
+                    .ok_or_else(|| vortex_err!("FRSE uncompressed size overflowed"))?;
+            }
+        }
+        pos += chunk_len;
+    }
+    Ok(())
 }
 
 fn validity_size(validity: Mask) -> u64 {

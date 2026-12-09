@@ -30,6 +30,7 @@ pub use frse::ReadOptions;
 pub use frse::ResidualMode;
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::fns::min_max::MinMax;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
@@ -49,6 +50,11 @@ pub fn initialize(session: &VortexSession) {
         Frse.id(),
         Some(MinMax.id()),
         &compute::min_max::FrseMinMaxKernel,
+    );
+    session.aggregate_fns().register_aggregate_kernel(
+        Frse.id(),
+        Some(IsConstant.id()),
+        &compute::is_constant::FrseIsConstantKernel,
     );
     rules::register_parent_rules(session);
 }

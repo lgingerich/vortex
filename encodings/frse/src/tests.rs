@@ -10,8 +10,10 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::fns::is_constant::is_constant;
 use vortex_array::aggregate_fn::fns::min_max::min_max;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ScalarFnArray;
@@ -25,10 +27,12 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::cast::test_cast_conformance;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
 use vortex_array::compute::conformance::filter::test_filter_conformance;
+use vortex_array::compute::conformance::mask::test_mask_conformance;
 use vortex_array::compute::conformance::take::test_take_conformance;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -45,6 +49,8 @@ use vortex_functions::builtins::ArrayFunctions;
 use vortex_functions::byte_length::ByteLength;
 use vortex_functions::like::Like;
 use vortex_functions::like::LikeOptions;
+use vortex_functions::list_contains::InList;
+use vortex_functions::list_contains::ListContains;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
@@ -557,6 +563,328 @@ fn test_selection_mask_pushdown_like_compare_between() -> VortexResult<()> {
     let actual = Like::try_new(encoded, pat.clone(), LikeOptions::default())?.into_array();
     let expected = Like::try_new(input, pat, LikeOptions::default())?.into_array();
     assert_arrays_eq!(actual, expected, &mut mismatched_ctx);
+
+    Ok(())
+}
+
+#[test]
+fn test_mask_stays_frse_and_matches_canonical() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    for input in [sample_urls().into_array(), sample_nullable().into_array()] {
+        let encoded = compress_frse(&input, &mut ctx)?.into_array();
+        test_mask_conformance(&encoded, &mut ctx);
+
+        let keep: Vec<bool> = (0..input.len()).map(|i| i % 2 == 0).collect();
+        let keep_arr = BoolArray::from_iter(keep).into_array();
+        let masked_frse = encoded.mask(keep_arr.clone())?.optimize_ctx(&ctx)?;
+        assert!(
+            masked_frse.is::<Frse>(),
+            "MaskReduce should keep Frse encoding without canonicalizing, got {}",
+            masked_frse.encoding_id()
+        );
+        let masked_expected = input.mask(keep_arr)?.optimize_ctx(&ctx)?;
+        assert_arrays_eq!(masked_frse, masked_expected, &mut ctx);
+
+        // MinMax and IsConstant must remain exact after out-of-band MaskReduce.
+        let actual_mm = min_max(&masked_frse, &mut ctx, NumericalAggregateOpts::default())?;
+        let expected_mm = min_max(
+            &masked_expected,
+            &mut ctx,
+            NumericalAggregateOpts::default(),
+        )?;
+        assert_eq!(actual_mm, expected_mm);
+        assert_eq!(
+            is_constant(&masked_frse, &mut ctx)?,
+            is_constant(&masked_expected, &mut ctx)?
+        );
+    }
+
+    // Masking out all rows makes IsConstant true and MinMax null.
+    let input = sample_urls().into_array();
+    let encoded = compress_frse(&input, &mut ctx)?.into_array();
+    let all_false = BoolArray::from_iter(vec![false; input.len()]).into_array();
+    let all_masked = encoded.mask(all_false)?.optimize_ctx(&ctx)?;
+    assert!(all_masked.is::<Frse>());
+    assert!(is_constant(&all_masked, &mut ctx)?);
+    assert_eq!(
+        min_max(&all_masked, &mut ctx, NumericalAggregateOpts::default())?,
+        None
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_list_contains_and_in_list_pushdown() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // Build both WholeDictionary (default) and Framed (whole_dictionary=false) blocks.
+    let low_card: Vec<Option<&str>> = (0..128)
+        .map(|i| match i % 5 {
+            0 => Some("us-east-1"),
+            1 => Some("eu-west-1"),
+            2 => None,
+            3 => Some("ap-south-1"),
+            _ => Some("sa-east-1"),
+        })
+        .collect();
+    let raw_nullable = VarBinViewArray::from_iter_nullable_str(low_card).into_array();
+    let raw_non_null = sample_urls().into_array();
+
+    let elem_dtype = DType::Utf8(Nullability::Nullable);
+    let lists = [
+        Scalar::list(
+            elem_dtype.clone(),
+            vec![
+                Scalar::utf8("us-east-1", Nullability::Nullable),
+                Scalar::utf8("ap-south-1", Nullability::Nullable),
+            ],
+            Nullability::NonNullable,
+        ),
+        Scalar::list(
+            elem_dtype.clone(),
+            vec![
+                Scalar::utf8("us-east-1", Nullability::Nullable),
+                Scalar::null(elem_dtype.clone()),
+            ],
+            Nullability::NonNullable,
+        ),
+        Scalar::list(
+            elem_dtype.clone(),
+            vec![Scalar::utf8("not-present", Nullability::Nullable)],
+            Nullability::NonNullable,
+        ),
+        Scalar::list(elem_dtype.clone(), vec![], Nullability::NonNullable),
+        Scalar::list(
+            elem_dtype.clone(),
+            vec![Scalar::null(elem_dtype)],
+            Nullability::NonNullable,
+        ),
+    ];
+
+    for raw in [&raw_nullable, &raw_non_null] {
+        for cfg in [
+            CodecConfig::default(),
+            CodecConfig::default().with_whole_dictionary(false),
+        ] {
+            let encoded = frse_compress(raw, cfg, &mut ctx)?;
+            let slices: Vec<std::ops::Range<usize>> = if raw.len() >= 10 {
+                vec![0..raw.len(), 3..raw.len() - 4]
+            } else {
+                vec![0..raw.len(), 1..raw.len() - 1]
+            };
+
+            for range in slices {
+                let enc_slice = encoded.slice(range.clone())?;
+                let raw_slice = raw.slice(range)?;
+                let len = enc_slice.len();
+
+                for list_scalar in &lists {
+                    let list_arr = ConstantArray::new(list_scalar.clone(), len).into_array();
+
+                    // ListContains (ordinary null semantics)
+                    let actual_lc = ListContains::try_new(list_arr.clone(), enc_slice.clone())?
+                        .into_array()
+                        .optimize_ctx(&ctx)?;
+                    let expected_lc = ListContains::try_new(list_arr.clone(), raw_slice.clone())?
+                        .into_array()
+                        .optimize_ctx(&ctx)?;
+                    assert_arrays_eq!(actual_lc, expected_lc, &mut ctx);
+
+                    // InList (SQL three-valued null semantics)
+                    let actual_in = InList::try_new(enc_slice.clone(), list_arr.clone())?
+                        .into_array()
+                        .optimize_ctx(&ctx)?;
+                    let expected_in = InList::try_new(raw_slice.clone(), list_arr)?
+                        .into_array()
+                        .optimize_ctx(&ctx)?;
+                    assert_arrays_eq!(actual_in, expected_in, &mut ctx);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_is_constant_frse() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // Constant non-null (WholeDictionary and Framed).
+    let const_input = VarBinViewArray::from_iter_str(vec!["constant-value"; 64]).into_array();
+    for cfg in [
+        CodecConfig::default(),
+        CodecConfig::default().with_whole_dictionary(false),
+    ] {
+        let encoded = frse_compress(&const_input, cfg, &mut ctx)?;
+        assert!(is_constant(&encoded, &mut ctx)?);
+    }
+
+    // Non-constant non-null.
+    let non_const = sample_urls().into_array();
+    let encoded_non_const = compress_frse(&non_const, &mut ctx)?.into_array();
+    assert!(!is_constant(&encoded_non_const, &mut ctx)?);
+
+    // Mixed null and identical non-null -> NOT constant.
+    let mixed_null =
+        VarBinViewArray::from_iter_nullable_str([Some("same"), None, Some("same"), Some("same")])
+            .into_array();
+    let encoded_mixed = compress_frse(&mixed_null, &mut ctx)?.into_array();
+    assert!(!is_constant(&encoded_mixed, &mut ctx)?);
+
+    // Empty array -> NOT constant.
+    let empty = VarBinViewArray::from_iter_str(Vec::<&str>::new()).into_array();
+    let encoded_empty = compress_frse(&empty, &mut ctx)?.into_array();
+    assert!(!is_constant(&encoded_empty, &mut ctx)?);
+
+    // Sliced constant region inside non-constant block.
+    let two_runs = VarBinViewArray::from_iter_str(["a", "a", "a", "b", "b"]).into_array();
+    let encoded_runs = compress_frse(&two_runs, &mut ctx)?.into_array();
+    assert!(is_constant(&encoded_runs.slice(0..3)?, &mut ctx)?);
+    assert!(!is_constant(&encoded_runs.slice(1..4)?, &mut ctx)?);
+
+    Ok(())
+}
+
+#[rstest]
+#[case("https://%cart", false, false)]
+#[case("https://%checkout%", false, false)]
+#[case("%shop%pay", false, false)]
+#[case("%example%checkout%", false, false)]
+#[case("https://%.com/%", false, false)]
+#[case("https://shop.example.com/products/44_0", false, false)]
+#[case("ftp://%_2026.tar.gz", false, false)]
+#[case("U_", false, false)]
+#[case("%CHECKOUT%pay", true, false)]
+#[case("HTTPS://%CART", true, false)]
+#[case("https://%cart", false, true)]
+#[case("%no_such_segment%anywhere%", false, false)]
+#[case("zzz%never_matches", false, false)]
+fn test_like_multi_wildcard_and_underscore_parity(
+    #[case] pattern: &str,
+    #[case] case_insensitive: bool,
+    #[case] negated: bool,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let options = LikeOptions {
+        negated,
+        case_insensitive,
+    };
+
+    for raw in [sample_urls().into_array(), sample_nullable().into_array()] {
+        for cfg in [
+            CodecConfig::default(),
+            CodecConfig::default().with_whole_dictionary(false),
+        ] {
+            let encoded = frse_compress(&raw, cfg, &mut ctx)?;
+            for range in [0..raw.len(), 1..raw.len() - 1] {
+                let enc_slice = encoded.slice(range.clone())?;
+                let raw_slice = raw.slice(range)?;
+                let pat = ConstantArray::new(pattern, enc_slice.len()).into_array();
+                let actual = Like::try_new(enc_slice, pat.clone(), options)?.into_array();
+                let expected = Like::try_new(raw_slice, pat, options)?.into_array();
+                assert_arrays_eq!(actual, expected, &mut ctx);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_zero_copy_pruning_never_loads_block() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Low-cardinality strings encode as uncompressed WholeDictionary, giving O(1) zero-copy
+    // borrowed min/max bounds on `FrseBlockRef`.
+    let values: Vec<&str> = (0..128)
+        .map(|i| match i % 4 {
+            0 => "mango",
+            1 => "orange",
+            2 => "peach",
+            _ => "plum",
+        })
+        .collect();
+    let raw = VarBinViewArray::from_iter_str(values).into_array();
+    let encoded = compress_frse(&raw, &mut ctx)?.into_array();
+
+    // Helper: fresh deserialized Frse array whose OnceLock block cache is empty.
+    let fresh_frse = || -> VortexResult<ArrayRef> {
+        let decoded = roundtrip_serde(&encoded)?;
+        let view = decoded.as_::<Frse>();
+        assert!(view.data().block_if_loaded().is_none());
+        Ok(decoded)
+    };
+
+    // 1. Compare(Lt) pruned below min ("apple" < "mango")
+    let arr = fresh_frse()?;
+    let rhs = ConstantArray::new("apple", arr.len()).into_array();
+    let actual = arr.compare(rhs.clone(), CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+    let expected = raw.compare(rhs, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(actual, expected, &mut ctx);
+    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
+
+    // 2. Compare(Gt) pruned above max ("zebra" > "plum")
+    let arr = fresh_frse()?;
+    let rhs = ConstantArray::new("zebra", arr.len()).into_array();
+    let actual = arr.compare(rhs.clone(), CompareOperator::Gt, CompareMode::TOTAL_ORDER)?;
+    let expected = raw.compare(rhs, CompareOperator::Gt, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(actual, expected, &mut ctx);
+    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
+
+    // 3. Between pruned outside [min, max]
+    let arr = fresh_frse()?;
+    let lower = ConstantArray::new("apricot", arr.len()).into_array();
+    let upper = ConstantArray::new("banana", arr.len()).into_array();
+    let opts = BetweenOptions {
+        lower_strict: StrictComparison::NonStrict,
+        upper_strict: StrictComparison::NonStrict,
+    };
+    let actual = arr
+        .clone()
+        .between(lower.clone(), upper.clone(), opts.clone())?;
+    let expected = raw.clone().between(lower, upper, opts)?;
+    assert_arrays_eq!(actual, expected, &mut ctx);
+    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
+
+    // 4. MinMax zero-copy from FrseBlockRef
+    let arr = fresh_frse()?;
+    let actual_mm = min_max(&arr, &mut ctx, NumericalAggregateOpts::default())?;
+    let expected_mm = min_max(&raw, &mut ctx, NumericalAggregateOpts::default())?;
+    assert_eq!(actual_mm, expected_mm);
+    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
+
+    // 5. IsConstant zero-copy from FrseBlockRef
+    let arr = fresh_frse()?;
+    assert!(!is_constant(&arr, &mut ctx)?);
+    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
+
+    // 6. ListContains pruned when all needles are out of [min, max]
+    let arr = fresh_frse()?;
+    let list_scalar = Scalar::list(
+        DType::Utf8(Nullability::NonNullable),
+        vec![
+            Scalar::utf8("apple", Nullability::NonNullable),
+            Scalar::utf8("zebra", Nullability::NonNullable),
+        ],
+        Nullability::NonNullable,
+    );
+    let list_arr = ConstantArray::new(list_scalar, arr.len()).into_array();
+    let actual_lc = ListContains::try_new(list_arr.clone(), arr.clone())?
+        .into_array()
+        .optimize_ctx(&ctx)?;
+    let expected_lc = ListContains::try_new(list_arr, raw.clone())?
+        .into_array()
+        .optimize_ctx(&ctx)?;
+    assert_arrays_eq!(actual_lc, expected_lc, &mut ctx);
+    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
+
+    // 7. Multi-wildcard Like pruned via prefix on FrseBlockRef
+    let arr = fresh_frse()?;
+    let pat = ConstantArray::new("zzz%foo", arr.len()).into_array();
+    let actual_like = Like::try_new(arr.clone(), pat.clone(), LikeOptions::default())?.into_array();
+    let expected_like = Like::try_new(raw, pat, LikeOptions::default())?.into_array();
+    assert_arrays_eq!(actual_like, expected_like, &mut ctx);
+    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
 
     Ok(())
 }

@@ -6,6 +6,8 @@ use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::cast::CastReduceAdaptor;
+use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
+use vortex_array::scalar_fn::builtin::mask::MaskReduceAdaptor;
 use vortex_session::VortexSession;
 
 use crate::Frse;
@@ -14,4 +16,5 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_reduce_parent_rule(Slice, Frse, const { &SliceReduceAdaptor(Frse) });
     kernels.register_reduce_parent_rule(Cast, Frse, const { &CastReduceAdaptor(Frse) });
+    kernels.register_reduce_parent_rule(MaskFn, Frse, const { &MaskReduceAdaptor(Frse) });
 }

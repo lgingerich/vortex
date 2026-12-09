@@ -240,6 +240,91 @@ impl FrseData {
         );
         Ok(block_ref)
     }
+
+    /// Borrow a prune-first view over this block: uses the memoized [`FrseBlock`] if already
+    /// loaded, otherwise borrows a zero-copy [`FrseBlockRef`] without parsing block tables.
+    pub(crate) fn pruner(&self) -> VortexResult<FrsePruner<'_>> {
+        match self.block_if_loaded() {
+            Some(block) => Ok(FrsePruner::Loaded(block)),
+            None => Ok(FrsePruner::Borrowed {
+                data: self,
+                block_ref: self.block_ref()?,
+            }),
+        }
+    }
+
+    /// Prune using the zero-copy [`FrseBlockRef`] when unloaded, then materialize the
+    /// [`FrseBlock`] and re-check with its full [`frse::BlockPruner`] if not pruned.
+    ///
+    /// Returns `Ok(None)` when either pruning stage proves no non-null row can match.
+    pub(crate) fn block_unless_pruned(
+        &self,
+        check_ref: impl FnOnce(&FrseBlockRef<'_>) -> bool,
+        check_block: impl FnOnce(&FrseBlock) -> bool,
+    ) -> VortexResult<Option<&Arc<FrseBlock>>> {
+        let block = match self.block_if_loaded() {
+            Some(block) => block,
+            None => {
+                let block_ref = self.block_ref()?;
+                if !check_ref(&block_ref) {
+                    return Ok(None);
+                }
+                self.block_from_ref(&block_ref)?
+            }
+        };
+        if !check_block(block) {
+            return Ok(None);
+        }
+        Ok(Some(block))
+    }
+}
+
+/// Prune-first view over an [`FrseData`] block that avoids materializing [`FrseBlock`] when
+/// zero-copy [`FrseBlockRef`] metadata can answer the query.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum FrsePruner<'a> {
+    Loaded(&'a Arc<FrseBlock>),
+    Borrowed {
+        data: &'a FrseData,
+        block_ref: FrseBlockRef<'a>,
+    },
+}
+
+impl<'a> FrsePruner<'a> {
+    /// Number of valid (non-null) rows in the underlying unsliced FRSE block.
+    pub(crate) fn valid_count(&self) -> u32 {
+        match self {
+            Self::Loaded(block) => block.valid_count(),
+            Self::Borrowed { block_ref, .. } => block_ref.valid_count(),
+        }
+    }
+
+    /// Number of null rows in the underlying unsliced FRSE block.
+    pub(crate) fn null_count(&self) -> u32 {
+        match self {
+            Self::Loaded(block) => block.null_count(),
+            Self::Borrowed { block_ref, .. } => block_ref.null_count(),
+        }
+    }
+
+    /// Borrow `(min, max)` non-null values if available without materializing a full block.
+    pub(crate) fn value_min_max(&self) -> Option<(&[u8], &[u8])> {
+        match self {
+            Self::Loaded(block) => {
+                let pruner = block.prune();
+                pruner.value_min().zip(pruner.value_max())
+            }
+            Self::Borrowed { block_ref, .. } => block_ref.value_min().zip(block_ref.value_max()),
+        }
+    }
+
+    /// Materialize and borrow the full [`FrseBlock`], reusing the already-validated header.
+    pub(crate) fn into_block(self) -> VortexResult<&'a Arc<FrseBlock>> {
+        match self {
+            Self::Loaded(block) => Ok(block),
+            Self::Borrowed { data, block_ref } => data.block_from_ref(&block_ref),
+        }
+    }
 }
 
 impl Display for FrseData {

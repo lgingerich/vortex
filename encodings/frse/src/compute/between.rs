@@ -66,18 +66,23 @@ impl BetweenKernel for Frse {
             StrictComparison::NonStrict => Bound::Included(upper_bytes.as_slice()),
         };
 
-        let block = array.data().block()?;
-        let bits = if !block.prune().might_contain_range(lower_bound, upper_bound) {
-            BitBuffer::new_unset(array.len())
-        } else {
-            let mut words = Vec::new();
-            block
-                .filter()
-                .with_optional_selection_mask(sel_words)
-                .between(lower_bound, upper_bound, &mut words)
-                .map_err(|e| vortex_err!("FRSE between filter failed: {e}"))?;
-            bitmap_to_bit_buffer(array, words)
+        let Some(block) = array.data().block_unless_pruned(
+            |r| r.might_contain_range(lower_bound, upper_bound),
+            |b| b.prune().might_contain_range(lower_bound, upper_bound),
+        )?
+        else {
+            return Ok(Some(
+                BoolArray::new(BitBuffer::new_unset(array.len()), validity).into_array(),
+            ));
         };
+
+        let mut words = Vec::new();
+        block
+            .filter()
+            .with_optional_selection_mask(sel_words)
+            .between(lower_bound, upper_bound, &mut words)
+            .map_err(|e| vortex_err!("FRSE between filter failed: {e}"))?;
+        let bits = bitmap_to_bit_buffer(array, words);
 
         Ok(Some(BoolArray::new(bits, validity).into_array()))
     }

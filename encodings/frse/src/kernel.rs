@@ -18,6 +18,9 @@ use vortex_functions::byte_length::ByteLength;
 use vortex_functions::byte_length::ByteLengthExecuteAdaptor;
 use vortex_functions::like::Like;
 use vortex_functions::like::LikeExecuteAdaptor;
+use vortex_functions::list_contains::InList;
+use vortex_functions::list_contains::ListContains;
+use vortex_functions::list_contains::ListContainsElementExecuteAdaptor;
 use vortex_session::VortexSession;
 
 use crate::Frse;
@@ -30,9 +33,12 @@ pub(super) fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Compare.id(), Frse, CompareExecuteAdaptor(Frse));
     kernels.register_execute_parent_kernel(Between.id(), Frse, BetweenExecuteAdaptor(Frse));
     kernels.register_execute_parent_kernel(Like.id(), Frse, LikeExecuteAdaptor(Frse));
-    kernels.register_execute_parent_kernel(
-        ByteLength.id(),
-        Frse,
-        ByteLengthExecuteAdaptor(Frse),
-    );
+    for membership in [ListContains.id(), InList.id()] {
+        kernels.register_execute_parent_kernel(
+            membership,
+            Frse,
+            ListContainsElementExecuteAdaptor(Frse),
+        );
+    }
+    kernels.register_execute_parent_kernel(ByteLength.id(), Frse, ByteLengthExecuteAdaptor(Frse));
 }

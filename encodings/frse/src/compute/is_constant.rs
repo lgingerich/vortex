@@ -68,33 +68,19 @@ impl DynAggregateKernel for FrseIsConstantKernel {
             return Ok(None);
         }
 
-        let pruner = frse.data().pruner()?;
+        let page = frse.data().page();
         let nullable_dtype = batch.dtype().as_nullable();
-        let (is_const, constant_value) =
-            if let Some((min_bytes, max_bytes)) = pruner.value_min_max() {
-                if min_bytes == max_bytes {
-                    (
-                        true,
-                        varbin_scalar(ByteBuffer::copy_from(min_bytes), &nullable_dtype),
-                    )
-                } else {
-                    (false, Scalar::null(nullable_dtype))
-                }
-            } else {
-                let block = pruner.into_block()?;
-                let (Some(min_bytes), Some(max_bytes)) = (block.value_min(), block.value_max())
-                else {
-                    return Ok(None);
-                };
-                if min_bytes == max_bytes {
-                    (
-                        true,
-                        varbin_scalar(ByteBuffer::copy_from(min_bytes), &nullable_dtype),
-                    )
-                } else {
-                    (false, Scalar::null(nullable_dtype))
-                }
-            };
+        let Some((min_bytes, max_bytes)) = page.compute_min_max() else {
+            return Ok(None);
+        };
+        let (is_const, constant_value) = if min_bytes == max_bytes {
+            (
+                true,
+                varbin_scalar(ByteBuffer::from(min_bytes), &nullable_dtype),
+            )
+        } else {
+            (false, Scalar::null(nullable_dtype))
+        };
 
         Ok(Some(Scalar::struct_(
             partial_dtype,

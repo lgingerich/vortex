@@ -32,7 +32,7 @@ impl OperationsVTable<Frse> for Frse {
             return Ok(Scalar::null(array.dtype().clone()));
         }
 
-        let block = array.data().block()?;
+        let page = array.data().page();
         let row_id = u32::try_from(array.data().slice_start() + index)
             .map_err(|_| vortex_err!("FRSE row index overflows u32"))?;
 
@@ -45,7 +45,7 @@ impl OperationsVTable<Frse> for Frse {
                 &mut local_buf
             }
         };
-        let is_non_null = block
+        let is_non_null = page
             .decode()
             .row(row_id, row_buf)
             .map_err(|e| vortex_err!("FRSE row {row_id} decode failed: {e}"))?;

@@ -14,17 +14,15 @@ use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
 
 use crate::Frse;
-use crate::compute::BlockSelectionMask;
-use crate::compute::run_block_filter;
+use crate::compute::run_page_filter;
 use crate::compute::scalar_bytes;
-use crate::compute::selection_mask_for_block;
 
 impl CompareKernel for Frse {
     fn compare(
         lhs: ArrayView<'_, Self>,
         rhs: &ArrayRef,
         operator: CompareOperator,
-        ctx: &mut ExecutionCtx,
+        _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let Some(constant) = rhs.as_constant() else {
             return Ok(None);
@@ -42,45 +40,33 @@ impl CompareKernel for Frse {
             ));
         }
 
-        let sel_mask = selection_mask_for_block(lhs, ctx);
-        if matches!(sel_mask, BlockSelectionMask::AllFalse) {
-            return Ok(Some(
-                BoolArray::new(BitBuffer::new_unset(lhs.len()), validity).into_array(),
-            ));
-        }
-        let sel_words = sel_mask.as_words();
-
-        let block = match operator {
-            CompareOperator::Eq | CompareOperator::NotEq => lhs
-                .data()
-                .block_unless_pruned(|r| r.might_contain(&needle), |b| b.might_contain(&needle))?,
-            CompareOperator::Lt => lhs.data().block_unless_pruned(
-                |r| r.might_contain_range(Bound::Unbounded, Bound::Excluded(&needle)),
-                |b| b.might_contain_range(Bound::Unbounded, Bound::Excluded(&needle)),
-            )?,
-            CompareOperator::Lte => lhs.data().block_unless_pruned(
-                |r| r.might_contain_range(Bound::Unbounded, Bound::Included(&needle)),
-                |b| b.might_contain_range(Bound::Unbounded, Bound::Included(&needle)),
-            )?,
-            CompareOperator::Gt => lhs.data().block_unless_pruned(
-                |r| r.might_contain_range(Bound::Excluded(&needle), Bound::Unbounded),
-                |b| b.might_contain_range(Bound::Excluded(&needle), Bound::Unbounded),
-            )?,
-            CompareOperator::Gte => lhs.data().block_unless_pruned(
-                |r| r.might_contain_range(Bound::Included(&needle), Bound::Unbounded),
-                |b| b.might_contain_range(Bound::Included(&needle), Bound::Unbounded),
-            )?,
+        let page = lhs.data().page();
+        let pruner = page.prune();
+        let might_match = match operator {
+            CompareOperator::Eq | CompareOperator::NotEq => pruner.might_contain(&needle),
+            CompareOperator::Lt => {
+                pruner.might_contain_range(Bound::Unbounded, Bound::Excluded(&needle))
+            }
+            CompareOperator::Lte => {
+                pruner.might_contain_range(Bound::Unbounded, Bound::Included(&needle))
+            }
+            CompareOperator::Gt => {
+                pruner.might_contain_range(Bound::Excluded(&needle), Bound::Unbounded)
+            }
+            CompareOperator::Gte => {
+                pruner.might_contain_range(Bound::Included(&needle), Bound::Unbounded)
+            }
         };
 
-        let Some(block) = block else {
+        if !might_match {
             let bits = match operator {
                 CompareOperator::NotEq => BitBuffer::new_set(lhs.len()),
                 _ => BitBuffer::new_unset(lhs.len()),
             };
             return Ok(Some(BoolArray::new(bits, validity).into_array()));
-        };
+        }
 
-        let bits = run_block_filter(lhs, block, sel_words, "compare", |filter, words| {
+        let bits = run_page_filter(lhs, page, "compare", |filter, words| {
             match operator {
                 CompareOperator::Eq => filter.eq(&needle, words),
                 CompareOperator::NotEq => filter.ne(&needle, words),

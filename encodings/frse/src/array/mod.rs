@@ -10,10 +10,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use frse::DecodeOptions;
-use frse::FrseBlock;
-use frse::FrseBlockRef;
-use frse::WholeDictionaryExport;
+use frse::FrseBuf;
+use frse::FrsePage;
+use frse::WholeDictView;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayHash;
@@ -82,20 +81,21 @@ pub struct FrseSlots {
 
 /// Non-child data for an [`Frse`]-encoded array.
 ///
-/// Buffer 0 holds the self-describing FRSE wire block. Parsing into a [`FrseBlock`]
-/// is deferred until the first decode or query and memoized across slices and casts.
+/// Buffer 0 holds the self-describing 80-byte directory-indexed `FRSE` (`version = 1`) wire
+/// block. Its layout is validated once in `O(1)` into an [`FrseBuf<ByteBuffer>`] so every decode,
+/// prune, and filter query borrows a zero-copy [`FrsePage<'_>`] with zero allocations.
 #[derive(Clone)]
 pub struct FrseData {
     /// The serialized FRSE wire block (buffer 0).
     wire_bytes: BufferHandle,
+    /// Pre-validated zero-copy [`FrseBuf`] sharing the host [`ByteBuffer`] of `wire_bytes`.
+    page: FrseBuf<ByteBuffer>,
     /// Total rows in the underlying FRSE block.
     unsliced_n_rows: usize,
     /// Logical slice start (inclusive).
     slice_start: usize,
     /// Logical slice stop (exclusive).
     slice_stop: usize,
-    /// Lazily deserialized and validated [`FrseBlock`].
-    block: Arc<OnceLock<Arc<FrseBlock>>>,
     /// Lazily built dictionary buffers and [`BinaryView`](vortex_array::arrays::varbinview::build_views::BinaryView)s
     /// for `WholeDictionary` blocks, shared across slices and casts.
     dict_views: Arc<OnceLock<CachedDictViews>>,
@@ -113,31 +113,41 @@ impl FrseData {
             slice_start <= slice_stop && slice_stop <= unsliced_n_rows,
             "Invalid FRSE slice bounds {slice_start}..{slice_stop} for block with {unsliced_n_rows} rows"
         );
+        let page = FrseBuf::open_trusted(wire_bytes.as_host().clone())
+            .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
+        vortex_ensure_eq!(
+            page.as_page().row_count() as usize,
+            unsliced_n_rows,
+            "FRSE wire block row count ({}) does not match metadata ({})",
+            page.as_page().row_count(),
+            unsliced_n_rows
+        );
         Ok(Self {
             wire_bytes,
+            page,
             unsliced_n_rows,
             slice_start,
             slice_stop,
-            block: Arc::new(OnceLock::new()),
             dict_views: Arc::new(OnceLock::new()),
         })
     }
 
-    /// Create unsliced [`FrseData`] with an already-materialized [`FrseBlock`], avoiding a
-    /// redundant wire parse on first use.
-    pub fn from_block(wire_bytes: BufferHandle, block: FrseBlock) -> Self {
-        let unsliced_n_rows = block.row_count() as usize;
-        Self {
+    /// Create unsliced [`FrseData`] from a serialized `FRSE` wire buffer.
+    pub fn from_buf(wire_bytes: BufferHandle) -> VortexResult<Self> {
+        let page = FrseBuf::open_trusted(wire_bytes.as_host().clone())
+            .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
+        let unsliced_n_rows = page.as_page().row_count() as usize;
+        Ok(Self {
             wire_bytes,
+            page,
             unsliced_n_rows,
             slice_start: 0,
             slice_stop: unsliced_n_rows,
-            block: Arc::new(OnceLock::from(Arc::new(block))),
             dict_views: Arc::new(OnceLock::new()),
-        }
+        })
     }
 
-    /// Return a logically sliced view sharing the wire buffer and memoized block cache.
+    /// Return a logically sliced view sharing the wire buffer and memoized dictionary view cache.
     pub fn with_slice(&self, range: Range<usize>) -> VortexResult<Self> {
         let len = self.slice_stop - self.slice_start;
         vortex_ensure!(
@@ -148,12 +158,19 @@ impl FrseData {
         );
         Ok(Self {
             wire_bytes: self.wire_bytes.clone(),
+            page: self.page.clone(),
             unsliced_n_rows: self.unsliced_n_rows,
             slice_start: self.slice_start + range.start,
             slice_stop: self.slice_start + range.end,
-            block: Arc::clone(&self.block),
             dict_views: Arc::clone(&self.dict_views),
         })
+    }
+
+    /// Borrow the zero-copy [`FrsePage`] view over `wire_bytes` in `O(1)` time with zero
+    /// allocations.
+    #[inline]
+    pub fn page(&self) -> FrsePage<'_> {
+        self.page.as_page()
     }
 
     /// The serialized FRSE wire bytes as a host [`ByteBuffer`].
@@ -164,6 +181,25 @@ impl FrseData {
     /// The [`BufferHandle`] holding the FRSE wire bytes (buffer 0).
     pub fn wire_bytes_handle(&self) -> &BufferHandle {
         &self.wire_bytes
+    }
+
+    /// Fixed per-block wire overhead in bytes (80-byte header/directory, optional CRC32C checksum,
+    /// inline symbol table, and radix alphabet/skeleton metadata) that does not grow with the
+    /// number of rows.
+    pub fn fixed_overhead_bytes(&self) -> u64 {
+        let bytes = self.wire_bytes().as_slice();
+        if bytes.len() < 80 {
+            return bytes.len() as u64;
+        }
+        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let checksum_bytes: u64 = if (flags & (1 << 9)) != 0 { 4 } else { 0 };
+        // Section directory slot [1] (SYMBOL_TABLE) length at bytes 28..32.
+        let symbol_table_len =
+            u64::from(u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]));
+        // Section directory slot [2] (RADIX_META) length at bytes 36..40.
+        let radix_meta_len =
+            u64::from(u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]));
+        (80 + checksum_bytes + symbol_table_len + radix_meta_len).min(bytes.len() as u64)
     }
 
     /// Total rows in the underlying unsliced FRSE block.
@@ -200,184 +236,33 @@ impl FrseData {
         self.slice_start == 0 && self.slice_stop == self.unsliced_n_rows
     }
 
-    /// Return the already-memoized [`FrseBlock`] without triggering a parse.
-    pub(crate) fn block_if_loaded(&self) -> Option<&Arc<FrseBlock>> {
-        self.block.get()
-    }
-
     /// Borrow the memoized dictionary buffers and views for a `WholeDictionary` block,
-    /// building them once on first access.
-    pub(crate) fn dict_views(
-        &self,
-        wd: WholeDictionaryExport<'_>,
-    ) -> VortexResult<&CachedDictViews> {
+    /// building them once on first access via zero-copy slicing of `wire_bytes`.
+    pub(crate) fn dict_views(&self, wd: WholeDictView<'_>) -> VortexResult<&CachedDictViews> {
         vortex_ensure!(
             wd.dictionary_count() > 0,
-            "WholeDictionaryExport must have at least one entry"
+            "WholeDictView must have at least one entry"
         );
         Ok(self
             .dict_views
-            .get_or_init(|| CachedDictViews::from_whole_dictionary(wd)))
+            .get_or_init(|| CachedDictViews::from_whole_dictionary(self.wire_bytes(), wd)))
     }
 
-    /// Borrow the memoized [`FrseBlock`], materializing from `block_ref` (skipping redundant
-    /// CRC32C verification) if not yet cached.
-    pub(crate) fn block_from_ref(
+    /// Borrow this page's [`WholeDictView`] when it is a non-empty `WholeDictionary` page and
+    /// `row_count > dict_len` (or `reuse_if_cached && self.dict_views.get().is_some()`).
+    pub(crate) fn whole_dictionary_for_len(
         &self,
-        block_ref: &FrseBlockRef<'_>,
-    ) -> VortexResult<&Arc<FrseBlock>> {
-        if let Some(block) = self.block.get() {
-            return Ok(block);
-        }
-        let parsed = block_ref
-            .to_owned_block()
-            .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
-        vortex_ensure_eq!(
-            parsed.row_count() as usize,
-            self.unsliced_n_rows,
-            "FRSE wire block row count ({}) does not match metadata ({})",
-            parsed.row_count(),
-            self.unsliced_n_rows
-        );
-        Ok(self.block.get_or_init(|| Arc::new(parsed)))
-    }
-
-    /// Borrow the memoized [`FrseBlock`], parsing `wire_bytes` on first access.
-    pub fn block(&self) -> VortexResult<&Arc<FrseBlock>> {
-        if let Some(block) = self.block.get() {
-            return Ok(block);
-        }
-        let parsed =
-            FrseBlock::from_bytes_trusted(self.wire_bytes().as_slice(), &DecodeOptions::default())
-                .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
-        vortex_ensure_eq!(
-            parsed.row_count() as usize,
-            self.unsliced_n_rows,
-            "FRSE wire block row count ({}) does not match metadata ({})",
-            parsed.row_count(),
-            self.unsliced_n_rows
-        );
-        Ok(self.block.get_or_init(|| Arc::new(parsed)))
-    }
-
-    /// Borrow `block`'s [`WholeDictionaryExport`] when `block` is a non-empty `WholeDictionary`
-    /// block and `row_count > dict_len` (or `reuse_if_cached && self.dict_views.get().is_some()`).
-    ///
-    /// Checks `block.whole_dictionary_count()` before calling `block.as_whole_dictionary()` so
-    /// deferred `LazyAnchorTable` decompression is skipped whenever the row-count guard rejects
-    /// dictionary sharing.
-    pub(crate) fn whole_dictionary_for_len<'a>(
-        &self,
-        block: &'a FrseBlock,
         row_count: usize,
         reuse_if_cached: bool,
-    ) -> Option<WholeDictionaryExport<'a>> {
-        let dict_len = block.whole_dictionary_count()?;
+    ) -> Option<WholeDictView<'_>> {
+        let wd = self.page().whole_dictionary()?;
+        let dict_len = wd.dictionary_count() as usize;
         if dict_len == 0
             || (row_count <= dict_len && !(reuse_if_cached && self.dict_views.get().is_some()))
         {
             return None;
         }
-        block.as_whole_dictionary()
-    }
-
-    /// Borrow a lightweight zero-copy [`FrseBlockRef`] over `wire_bytes`.
-    pub fn block_ref(&self) -> VortexResult<FrseBlockRef<'_>> {
-        let block_ref = FrseBlockRef::from_bytes_trusted(
-            self.wire_bytes().as_slice(),
-            &DecodeOptions::default(),
-        )
-        .map_err(|e| vortex_err!("Invalid FRSE block header: {e}"))?;
-        vortex_ensure_eq!(
-            block_ref.row_count() as usize,
-            self.unsliced_n_rows,
-            "FRSE wire block row count ({}) does not match metadata ({})",
-            block_ref.row_count(),
-            self.unsliced_n_rows
-        );
-        Ok(block_ref)
-    }
-
-    /// Borrow a prune-first view over this block: uses the memoized [`FrseBlock`] if already
-    /// loaded, otherwise borrows a zero-copy [`FrseBlockRef`] without parsing block tables.
-    pub(crate) fn pruner(&self) -> VortexResult<FrsePruner<'_>> {
-        match self.block_if_loaded() {
-            Some(block) => Ok(FrsePruner::Loaded(block)),
-            None => Ok(FrsePruner::Borrowed {
-                data: self,
-                block_ref: self.block_ref()?,
-            }),
-        }
-    }
-
-    /// Prune using the zero-copy [`FrseBlockRef`] when unloaded, then materialize the
-    /// [`FrseBlock`] and re-check with its block-level pruning methods if not pruned.
-    ///
-    /// Returns `Ok(None)` when either pruning stage proves no non-null row can match.
-    pub(crate) fn block_unless_pruned(
-        &self,
-        check_ref: impl FnOnce(&FrseBlockRef<'_>) -> bool,
-        check_block: impl FnOnce(&FrseBlock) -> bool,
-    ) -> VortexResult<Option<&Arc<FrseBlock>>> {
-        let block = match self.block_if_loaded() {
-            Some(block) => block,
-            None => {
-                let block_ref = self.block_ref()?;
-                if !check_ref(&block_ref) {
-                    return Ok(None);
-                }
-                self.block_from_ref(&block_ref)?
-            }
-        };
-        if !check_block(block) {
-            return Ok(None);
-        }
-        Ok(Some(block))
-    }
-}
-
-/// Prune-first view over an [`FrseData`] block that avoids materializing [`FrseBlock`] when
-/// zero-copy [`FrseBlockRef`] metadata can answer the query.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum FrsePruner<'a> {
-    Loaded(&'a Arc<FrseBlock>),
-    Borrowed {
-        data: &'a FrseData,
-        block_ref: FrseBlockRef<'a>,
-    },
-}
-
-impl<'a> FrsePruner<'a> {
-    /// Number of valid (non-null) rows in the underlying unsliced FRSE block.
-    pub(crate) fn valid_count(&self) -> u32 {
-        match self {
-            Self::Loaded(block) => block.valid_count(),
-            Self::Borrowed { block_ref, .. } => block_ref.valid_count(),
-        }
-    }
-
-    /// Number of null rows in the underlying unsliced FRSE block.
-    pub(crate) fn null_count(&self) -> u32 {
-        match self {
-            Self::Loaded(block) => block.null_count(),
-            Self::Borrowed { block_ref, .. } => block_ref.null_count(),
-        }
-    }
-
-    /// Borrow `(min, max)` non-null values if available without materializing a full block.
-    pub(crate) fn value_min_max(&self) -> Option<(&[u8], &[u8])> {
-        match self {
-            Self::Loaded(block) => block.value_min().zip(block.value_max()),
-            Self::Borrowed { block_ref, .. } => block_ref.value_min().zip(block_ref.value_max()),
-        }
-    }
-
-    /// Materialize and borrow the full [`FrseBlock`], reusing the already-validated header.
-    pub(crate) fn into_block(self) -> VortexResult<&'a Arc<FrseBlock>> {
-        match self {
-            Self::Loaded(block) => Ok(block),
-            Self::Borrowed { data, block_ref } => data.block_from_ref(&block_ref),
-        }
+        Some(wd)
     }
 }
 
@@ -473,10 +358,6 @@ impl VTable for Frse {
         *ID
     }
 
-    fn supports_selection_mask(&self) -> bool {
-        true
-    }
-
     fn validate(
         &self,
         data: &Self::TypedArrayData,
@@ -511,11 +392,12 @@ impl VTable for Frse {
         buffers: &[BufferHandle],
     ) -> VortexResult<ArrayParts<Self>> {
         vortex_ensure_eq!(buffers.len(), 1);
-        let mut data = array.data().clone();
-        data.wire_bytes = buffers[0].clone();
-        // Drop cached block and dictionary views since the replacement buffer may differ.
-        data.block = Arc::new(OnceLock::new());
-        data.dict_views = Arc::new(OnceLock::new());
+        let data = FrseData::try_new(
+            buffers[0].clone(),
+            array.unsliced_n_rows(),
+            array.slice_start(),
+            array.slice_stop(),
+        )?;
         Ok(ArrayParts::new(
             self.clone(),
             array.dtype().clone(),
@@ -553,14 +435,10 @@ impl VTable for Frse {
             .array()
             .validity()?
             .execute_mask(array.array().len(), ctx)?;
-        let block = array.data().block()?;
         // Only adopt the shared dictionary buffer on `WholeDictionary` when the slice is larger
         // than the dictionary (or views are already cached), so tiny slices don't pin large
         // unreferenced dictionary buffers.
-        if let Some(wd) = array
-            .data()
-            .whole_dictionary_for_len(block, array.len(), true)
-        {
+        if let Some(wd) = array.data().whole_dictionary_for_len(array.len(), true) {
             return append_whole_dictionary_to_varbinview(array, wd, &validity, builder);
         }
         let (data, offsets) = decode_frse_slice(array)?;
@@ -579,8 +457,7 @@ fn append_to_varbin<O: OffsetBuilderPType>(
         .array()
         .validity()?
         .execute_mask(array.array().len(), ctx)?;
-    let block = array.data().block()?;
-    if let Some(wd) = block.as_whole_dictionary() {
+    if let Some(wd) = array.data().page().whole_dictionary() {
         return append_whole_dictionary_to_varbin(array, wd, &validity, builder);
     }
     let (data, offsets) = decode_frse_slice(array)?;

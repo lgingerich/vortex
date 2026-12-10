@@ -39,12 +39,8 @@ impl FilterKernel for Frse {
                 ))
             }
             Mask::Values(values) => {
-                let block = array.data().block()?;
                 let true_count = values.true_count();
-                if let Some(wd) = array
-                    .data()
-                    .whole_dictionary_for_len(block, true_count, false)
-                {
+                if let Some(wd) = array.data().whole_dictionary_for_len(true_count, false) {
                     let dict_values = build_dictionary_values(array.data(), wd, array.dtype())?;
                     let validity = array.array_validity().filter(mask)?;
                     let codes = filter_whole_dictionary_codes(array, wd, values, validity)?;
@@ -54,7 +50,9 @@ impl FilterKernel for Frse {
                 let mut out_bytes = Vec::new();
                 let mut offsets = Vec::new();
                 let words: Vec<u64> = values.bit_buffer().chunks().iter_padded().collect();
-                block
+                array
+                    .data()
+                    .page()
                     .decode()
                     .mask_range(
                         array.data().slice_u32_range()?,

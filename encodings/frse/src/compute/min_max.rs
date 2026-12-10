@@ -17,10 +17,30 @@ use vortex_mask::Mask;
 use crate::Frse;
 use crate::FrseArraySlotsExt;
 
-/// FRSE-specific `MinMax` aggregate kernel backed by zero-copy `FrseBlockRef::value_min/max()`
-/// with fallback to `FrseBlock::value_min/max()`.
+/// FRSE-specific `MinMax` aggregate kernel backed by [`FrsePage::compute_min_max`](frse::FrsePage::compute_min_max).
 #[derive(Debug)]
 pub(crate) struct FrseMinMaxKernel;
+
+fn page_null_count(page: frse::FrsePage<'_>) -> usize {
+    let row_count = page.row_count() as usize;
+    if page.all_null() {
+        return row_count;
+    }
+    let Some(bitmap) = page.validity_bitmap() else {
+        return 0;
+    };
+    let full_bytes = row_count / 8;
+    let rem_bits = row_count % 8;
+    let mut valid: usize = bitmap[..full_bytes]
+        .iter()
+        .map(|b| b.count_ones() as usize)
+        .sum();
+    if rem_bits > 0 {
+        let tail_mask = (1u8 << rem_bits) - 1;
+        valid += (bitmap[full_bytes] & tail_mask).count_ones() as usize;
+    }
+    row_count - valid
+}
 
 impl DynAggregateKernel for FrseMinMaxKernel {
     fn aggregate(
@@ -37,7 +57,7 @@ impl DynAggregateKernel for FrseMinMaxKernel {
             return Ok(None);
         };
 
-        // Block-level zone maps cover the unsliced block; let sliced arrays fall back.
+        // Block-level min/max cover the unsliced block; let sliced arrays fall back.
         if !frse.data().is_unsliced() {
             return Ok(None);
         }
@@ -47,7 +67,7 @@ impl DynAggregateKernel for FrseMinMaxKernel {
             return Ok(Some(Scalar::null(struct_dtype)));
         }
 
-        let pruner = frse.data().pruner()?;
+        let page = frse.data().page();
 
         // Guard against out-of-band masking (`MaskReduce`) that added nulls to `validity_child`
         // without re-encoding `wire_bytes`.
@@ -57,7 +77,7 @@ impl DynAggregateKernel for FrseMinMaxKernel {
                 Mask::AllTrue(_) => {}
                 Mask::Values(values) => {
                     let vortex_nulls = values.len() - values.true_count();
-                    if pruner.null_count() as usize != vortex_nulls {
+                    if page_null_count(page) != vortex_nulls {
                         return Ok(None);
                     }
                 }
@@ -66,27 +86,17 @@ impl DynAggregateKernel for FrseMinMaxKernel {
             return Ok(Some(Scalar::null(struct_dtype)));
         }
 
-        if pruner.valid_count() == 0 {
+        if page.all_null() {
             return Ok(Some(Scalar::null(struct_dtype)));
         }
 
-        let value_dtype = frse.dtype().as_nonnullable();
-        let (min_scalar, max_scalar) = if let Some((min_bytes, max_bytes)) = pruner.value_min_max()
-        {
-            (
-                varbin_scalar(ByteBuffer::copy_from(min_bytes), &value_dtype),
-                varbin_scalar(ByteBuffer::copy_from(max_bytes), &value_dtype),
-            )
-        } else {
-            let block = pruner.into_block()?;
-            let (Some(min_bytes), Some(max_bytes)) = (block.value_min(), block.value_max()) else {
-                return Ok(Some(Scalar::null(struct_dtype)));
-            };
-            (
-                varbin_scalar(ByteBuffer::copy_from(min_bytes), &value_dtype),
-                varbin_scalar(ByteBuffer::copy_from(max_bytes), &value_dtype),
-            )
+        let Some((min_bytes, max_bytes)) = page.compute_min_max() else {
+            return Ok(Some(Scalar::null(struct_dtype)));
         };
+
+        let value_dtype = frse.dtype().as_nonnullable();
+        let min_scalar = varbin_scalar(ByteBuffer::from(min_bytes), &value_dtype);
+        let max_scalar = varbin_scalar(ByteBuffer::from(max_bytes), &value_dtype);
 
         Ok(Some(Scalar::struct_(
             struct_dtype,

@@ -27,7 +27,6 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
-use vortex_mask::Mask;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
@@ -854,7 +853,6 @@ pub struct ExecutionCtx {
     kernels: Arc<ContextKernels>,
     // OnceLock avoids snapshotting the aggregate kernels when a context does not aggregate.
     aggregate_kernels: OnceLock<AggregateKernels>,
-    selection_mask: Option<Mask>,
     #[cfg(debug_assertions)]
     id: usize,
     #[cfg(debug_assertions)]
@@ -886,7 +884,6 @@ impl ExecutionCtx {
             allocator: OnceLock::new(),
             kernels,
             aggregate_kernels: OnceLock::new(),
-            selection_mask: None,
             #[cfg(debug_assertions)]
             id: {
                 static EXEC_CTX_ID: AtomicUsize = AtomicUsize::new(0);
@@ -935,22 +932,6 @@ impl ExecutionCtx {
     /// Set the allocator for this execution context.
     pub fn with_allocator(mut self, allocator: BufferAllocatorRef) -> Self {
         self.allocator = OnceLock::from(allocator);
-        self
-    }
-
-    /// Return the optional active-row selection mask for this execution.
-    ///
-    /// When `Some(mask)`, compressed-domain filter kernels whose array length matches
-    /// `mask.len()` may skip evaluation for rows where `mask` is `false`. Output values
-    /// at unselected rows are unspecified; the caller is responsible for intersecting
-    /// the result with `mask`.
-    pub fn selection_mask(&self) -> Option<&Mask> {
-        self.selection_mask.as_ref()
-    }
-
-    /// Attach an active-row selection mask for compressed-domain filter pushdown.
-    pub fn with_selection_mask(mut self, mask: Mask) -> Self {
-        self.selection_mask = Some(mask);
         self
     }
 

@@ -22,26 +22,20 @@ use vortex_functions::like::LikeKernel;
 use vortex_functions::like::LikeOptions;
 
 use crate::Frse;
-use crate::compute::BlockSelectionMask;
-use crate::compute::run_block_filter;
-use crate::compute::selection_mask_for_block;
+use crate::compute::run_page_filter;
 use crate::whole_dictionary::build_dictionary_values;
 
 /// Evaluate Unicode `ILIKE` once over the `D` unique entries of a `WholeDictionary` FRSE block
 /// and gather the resulting booleans across `array`'s logical slice when `0 < D < active_rows`.
 fn try_whole_dictionary_like(
     array: ArrayView<'_, Frse>,
-    block: &frse::FrseBlock,
     active_rows: usize,
     pattern_scalar: &Scalar,
     options: LikeOptions,
     validity: Validity,
     ctx: &ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    let Some(wd) = array
-        .data()
-        .whole_dictionary_for_len(block, active_rows, false)
-    else {
+    let Some(wd) = array.data().whole_dictionary_for_len(active_rows, false) else {
         return Ok(None);
     };
     let dict_len = wd.dictionary_count() as usize;
@@ -63,6 +57,19 @@ fn try_whole_dictionary_like(
         })
         .map_err(|e| vortex_err!("FRSE WholeDictionary like gather failed: {e}"))?;
     Ok(Some(BoolArray::new(out.freeze(), validity).into_array()))
+}
+
+/// Returns `true` when FRSE's byte-level ASCII case-insensitive `LIKE` is 100% equivalent to
+/// Unicode `ILIKE` even on non-ASCII UTF-8 haystacks:
+/// - `pattern` is pure ASCII (UTF-8 guarantees multi-byte codepoints never contain `0x00..=0x7F`),
+/// - `pattern` contains no `_` wildcard (which matches one Unicode scalar value, not one byte),
+/// - `pattern` contains no `k`/`K` or `s`/`S` (the only ASCII letters in Unicode simple
+///   case-folding that fold to non-ASCII codepoints: `U+212A` 'K' and `U+017F` 'ſ').
+fn ascii_ilike_is_unicode_exact(pattern: &str) -> bool {
+    pattern.is_ascii()
+        && !pattern
+            .bytes()
+            .any(|b| matches!(b, b'_' | b'k' | b'K' | b's' | b'S'))
 }
 
 impl LikeKernel for Frse {
@@ -88,53 +95,41 @@ impl LikeKernel for Frse {
             ));
         }
 
-        let sel_mask = selection_mask_for_block(array, ctx);
-        if matches!(sel_mask, BlockSelectionMask::AllFalse) {
-            return Ok(Some(
-                BoolArray::new(BitBuffer::new_unset(array.len()), validity).into_array(),
-            ));
-        }
-        let sel_words = sel_mask.as_words();
-        let active_rows = match sel_words {
-            Some(words) => words.iter().map(|w| w.count_ones() as usize).sum(),
-            None => array.len(),
-        };
         let pattern_bytes = pattern_str.as_bytes();
 
-        // Vortex `ILIKE` uses Unicode case-folding (e.g. U+212A 'K' matches 'k'), which only
-        // matches FRSE's ASCII case-insensitive filter when both pattern and haystack are pure
-        // ASCII. On non-ASCII `WholeDictionary` blocks, evaluate canonical Unicode `Like` once on
-        // the `D` unique dictionary values when `D < active_rows`.
+        let page = array.data().page();
+
+        // Vortex `ILIKE` uses Unicode case-folding (e.g. U+212A 'K' matches 'k', U+017F 'ſ'
+        // matches 's') and char-level `_` wildcards. Use FRSE's ASCII case-insensitive filter
+        // whenever either the block is pure ASCII or the pattern is guaranteed Unicode-exact on
+        // arbitrary UTF-8 haystacks; otherwise evaluate canonical Unicode `Like` once on the `D`
+        // unique dictionary values when `D < array.len()`.
         if options.case_insensitive {
-            let block = array.data().block()?;
-            if !pattern_str.is_ascii() || !block.is_ascii() {
+            let can_use_ascii_fast_path = pattern_str.is_ascii()
+                && (page.is_ascii() || ascii_ilike_is_unicode_exact(pattern_str));
+            if !can_use_ascii_fast_path {
                 return try_whole_dictionary_like(
                     array,
-                    block,
-                    active_rows,
+                    array.len(),
                     pattern_scalar,
                     options,
                     validity,
                     ctx,
                 );
             }
-            let matches = run_block_filter(array, block, sel_words, "like", |filter, words| {
+            let matches = run_page_filter(array, page, "like", |filter, words| {
                 filter.like_ignore_ascii_case(pattern_bytes, words)
             })?;
             let matches = if options.negated { !matches } else { matches };
             return Ok(Some(BoolArray::new(matches, validity).into_array()));
         }
 
-        let block = array.data().block_unless_pruned(
-            |r| r.might_contain_like(pattern_bytes),
-            |b| b.might_contain_like(pattern_bytes),
-        )?;
-
-        let matches = match block {
-            None => BitBuffer::new_unset(array.len()),
-            Some(block) => run_block_filter(array, block, sel_words, "like", |filter, words| {
+        let matches = if !page.prune().might_contain_like(pattern_bytes) {
+            BitBuffer::new_unset(array.len())
+        } else {
+            run_page_filter(array, page, "like", |filter, words| {
                 filter.like(pattern_bytes, words)
-            })?,
+            })?
         };
 
         let matches = if options.negated { !matches } else { matches };

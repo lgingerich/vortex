@@ -75,10 +75,9 @@ impl TakeExecute for Frse {
             )?
         });
 
-        let block = array.data().block()?;
         if let Some(wd) = array
             .data()
-            .whole_dictionary_for_len(block, indices_prim.len(), false)
+            .whole_dictionary_for_len(indices_prim.len(), false)
         {
             let dict_values = build_dictionary_values(array.data(), wd, &dtype)?;
             let codes = take_whole_dictionary_codes(
@@ -93,7 +92,9 @@ impl TakeExecute for Frse {
 
         let mut out_bytes = Vec::new();
         let mut offsets = Vec::new();
-        block
+        array
+            .data()
+            .page()
             .decode()
             .indices(&row_ids, &mut out_bytes, &mut offsets)
             .map_err(|e| vortex_err!("FRSE take decode failed: {e}"))?;

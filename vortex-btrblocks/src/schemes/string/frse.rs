@@ -65,14 +65,9 @@ impl Scheme for FrseScheme {
     /// Fixed per-block wire header, symbol dictionary, and radix alphabet tables that do not
     /// grow with the number of rows.
     fn fixed_nbytes(&self, compressed: &ArrayRef) -> u64 {
-        compressed.as_opt::<Frse>().map_or(0, |frse| {
-            let Ok(block) = frse.data().block() else {
-                return 0;
-            };
-            block
-                .fixed_overhead_bytes()
-                .min(frse.wire_bytes().len() as u64)
-        })
+        compressed
+            .as_opt::<Frse>()
+            .map_or(0, |frse| frse.data().fixed_overhead_bytes())
     }
 
     fn expected_compression_ratio(
@@ -180,8 +175,8 @@ mod tests {
             compressed
                 .as_::<Frse>()
                 .data()
-                .block()?
-                .as_whole_dictionary()
+                .page()
+                .whole_dictionary()
                 .is_none()
         );
         assert_arrays_eq!(compressed, input, &mut ctx);

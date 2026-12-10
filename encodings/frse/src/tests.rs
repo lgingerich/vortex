@@ -432,154 +432,6 @@ fn sample_framed_nullable(n: usize) -> VarBinArray {
     )
 }
 
-fn eval_mask_with_selection(
-    expr_arr: ArrayRef,
-    sel_mask: &Mask,
-    apply_ctx_mask: bool,
-) -> VortexResult<Mask> {
-    let mut ctx = SESSION.create_execution_ctx();
-    if apply_ctx_mask {
-        ctx = ctx.with_selection_mask(sel_mask.clone());
-    }
-    let out = expr_arr.fill_null(false)?.execute::<Mask>(&mut ctx)?;
-    Ok(sel_mask & &out)
-}
-
-#[test]
-fn test_selection_mask_pushdown_like_compare_between() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let n = 197; // non-word-aligned length (> 3 u64 words)
-    let datasets = [
-        sample_whole_dict_nullable(n).into_array(),
-        sample_framed_nullable(n).into_array(),
-    ];
-
-    // Slice ranges covering unsliced, non-word-aligned start, and straddling word boundaries.
-    let slices: &[Option<std::ops::Range<usize>>] = &[None, Some(5..140), Some(63..195)];
-
-    for input in datasets {
-        let encoded = compress_frse(&input, &mut ctx)?.into_array();
-        assert!(encoded.supports_selection_mask());
-
-        for slice in slices {
-            let (in_arr, enc_arr) = match slice {
-                Some(r) => (input.slice(r.clone())?, encoded.slice(r.clone())?),
-                None => (input.clone(), encoded.clone()),
-            };
-            let len = in_arr.len();
-
-            // Build sparse, dense, sliced-bit-offset, all-false, and all-true masks.
-            let sparse = Mask::from_iter((0..len).map(|i| i % 17 == 0));
-            let dense = Mask::from_iter((0..len).map(|i| i % 3 != 0));
-            let offset_full = Mask::from_iter((0..len + 13).map(|i| i % 5 == 1 || i % 9 == 0));
-            let offset_sliced = offset_full.slice(7..7 + len);
-            let masks = [
-                sparse,
-                dense,
-                offset_sliced,
-                Mask::new_false(len),
-                Mask::new_true(len),
-            ];
-
-            for mask in &masks {
-                // LIKE: equals, starts_with, ends_with, contains (case-sensitive, CI, negated).
-                for (pat, negated, ci) in [
-                    ("https://shop.example.com/google/cart", false, false),
-                    ("https://search.example.com/%", false, false),
-                    ("%/details", false, false),
-                    ("%google%", false, false),
-                    ("%google%", false, true),
-                    ("%google%", true, false),
-                    ("%nonexistent_xyz%", false, false),
-                    ("%", false, false),
-                ] {
-                    let opts = LikeOptions {
-                        negated,
-                        case_insensitive: ci,
-                    };
-                    let pat_arr = ConstantArray::new(pat, len).into_array();
-                    let actual = eval_mask_with_selection(
-                        Like::try_new(enc_arr.clone(), pat_arr.clone(), opts)?.into_array(),
-                        mask,
-                        true,
-                    )?;
-                    let expected = eval_mask_with_selection(
-                        Like::try_new(in_arr.clone(), pat_arr, opts)?.into_array(),
-                        mask,
-                        false,
-                    )?;
-                    assert_eq!(
-                        actual, expected,
-                        "Like mismatch pat={pat} neg={negated} ci={ci} slice={slice:?}"
-                    );
-                }
-
-                // Compare: all 6 operators.
-                for op in [
-                    CompareOperator::Eq,
-                    CompareOperator::NotEq,
-                    CompareOperator::Lt,
-                    CompareOperator::Lte,
-                    CompareOperator::Gt,
-                    CompareOperator::Gte,
-                ] {
-                    let rhs = ConstantArray::new("https://docs.example.com/Google/guide", len)
-                        .into_array();
-                    let actual = eval_mask_with_selection(
-                        enc_arr.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?,
-                        mask,
-                        true,
-                    )?;
-                    let expected = eval_mask_with_selection(
-                        in_arr.compare(rhs, op, CompareMode::TOTAL_ORDER)?,
-                        mask,
-                        false,
-                    )?;
-                    assert_eq!(
-                        actual, expected,
-                        "Compare mismatch op={op:?} slice={slice:?}"
-                    );
-                }
-
-                // Between: strict & non-strict bounds.
-                let lower = ConstantArray::new("https://cdn.example.com/", len).into_array();
-                let upper = ConstantArray::new("https://shop.example.com/z", len).into_array();
-                let opts = BetweenOptions {
-                    lower_strict: StrictComparison::NonStrict,
-                    upper_strict: StrictComparison::Strict,
-                };
-                let actual = eval_mask_with_selection(
-                    enc_arr
-                        .clone()
-                        .between(lower.clone(), upper.clone(), opts.clone())?,
-                    mask,
-                    true,
-                )?;
-                let expected = eval_mask_with_selection(
-                    in_arr.clone().between(lower, upper, opts)?,
-                    mask,
-                    false,
-                )?;
-                assert_eq!(actual, expected, "Between mismatch slice={slice:?}");
-            }
-        }
-    }
-
-    // Defensive check: mismatched selection mask length is ignored safely.
-    let input = sample_nullable().into_array();
-    let encoded = compress_frse(&input, &mut ctx)?.into_array();
-    let wrong_mask = Mask::new_false(input.len() + 3);
-    let mut mismatched_ctx = SESSION
-        .create_execution_ctx()
-        .with_selection_mask(wrong_mask);
-    let pat = ConstantArray::new("%US%", input.len()).into_array();
-    let actual = Like::try_new(encoded, pat.clone(), LikeOptions::default())?.into_array();
-    let expected = Like::try_new(input, pat, LikeOptions::default())?.into_array();
-    assert_arrays_eq!(actual, expected, &mut mismatched_ctx);
-
-    Ok(())
-}
-
 #[test]
 fn test_mask_stays_frse_and_matches_canonical() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
@@ -805,10 +657,10 @@ fn test_like_multi_wildcard_and_underscore_parity(
 }
 
 #[test]
-fn test_zero_copy_pruning_never_loads_block() -> VortexResult<()> {
+fn test_zero_copy_pruning_parity() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    // Low-cardinality strings encode as uncompressed WholeDictionary, giving O(1) zero-copy
-    // borrowed min/max bounds on `FrseBlockRef`.
+    // Low-cardinality strings encode as Flat WholeDictionary, giving O(1) zero-copy
+    // pruning on `FrsePage::prune()`.
     let values: Vec<&str> = (0..128)
         .map(|i| match i % 4 {
             0 => "mango",
@@ -820,29 +672,29 @@ fn test_zero_copy_pruning_never_loads_block() -> VortexResult<()> {
     let raw = VarBinViewArray::from_iter_str(values).into_array();
     let encoded = compress_frse(&raw, &mut ctx)?.into_array();
 
-    // Helper: fresh deserialized Frse array whose OnceLock block cache is empty.
-    let fresh_frse = || -> VortexResult<ArrayRef> {
-        let decoded = roundtrip_serde(&encoded)?;
-        let view = decoded.as_::<Frse>();
-        assert!(view.data().block_if_loaded().is_none());
-        Ok(decoded)
-    };
+    let fresh_frse = || -> VortexResult<ArrayRef> { roundtrip_serde(&encoded) };
 
     // 1. Compare(Lt) pruned below min ("apple" < "mango")
     let arr = fresh_frse()?;
+    assert!(!arr.as_::<Frse>().data().page().prune().might_contain_range(
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Excluded(b"apple".as_slice()),
+    ));
     let rhs = ConstantArray::new("apple", arr.len()).into_array();
     let actual = arr.compare(rhs.clone(), CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
     let expected = raw.compare(rhs, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
     assert_arrays_eq!(actual, expected, &mut ctx);
-    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
 
     // 2. Compare(Gt) pruned above max ("zebra" > "plum")
     let arr = fresh_frse()?;
+    assert!(!arr.as_::<Frse>().data().page().prune().might_contain_range(
+        std::ops::Bound::Excluded(b"zebra".as_slice()),
+        std::ops::Bound::Unbounded,
+    ));
     let rhs = ConstantArray::new("zebra", arr.len()).into_array();
     let actual = arr.compare(rhs.clone(), CompareOperator::Gt, CompareMode::TOTAL_ORDER)?;
     let expected = raw.compare(rhs, CompareOperator::Gt, CompareMode::TOTAL_ORDER)?;
     assert_arrays_eq!(actual, expected, &mut ctx);
-    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
 
     // 3. Between pruned outside [min, max]
     let arr = fresh_frse()?;
@@ -857,19 +709,16 @@ fn test_zero_copy_pruning_never_loads_block() -> VortexResult<()> {
         .between(lower.clone(), upper.clone(), opts.clone())?;
     let expected = raw.clone().between(lower, upper, opts)?;
     assert_arrays_eq!(actual, expected, &mut ctx);
-    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
 
-    // 4. MinMax zero-copy from FrseBlockRef
+    // 4. MinMax zero-copy from FrsePage
     let arr = fresh_frse()?;
     let actual_mm = min_max(&arr, &mut ctx, NumericalAggregateOpts::default())?;
     let expected_mm = min_max(&raw, &mut ctx, NumericalAggregateOpts::default())?;
     assert_eq!(actual_mm, expected_mm);
-    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
 
-    // 5. IsConstant zero-copy from FrseBlockRef
+    // 5. IsConstant zero-copy from FrsePage
     let arr = fresh_frse()?;
     assert!(!is_constant(&arr, &mut ctx)?);
-    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
 
     // 6. ListContains pruned when all needles are out of [min, max]
     let arr = fresh_frse()?;
@@ -889,15 +738,14 @@ fn test_zero_copy_pruning_never_loads_block() -> VortexResult<()> {
         .into_array()
         .optimize_ctx(&ctx)?;
     assert_arrays_eq!(actual_lc, expected_lc, &mut ctx);
-    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
 
-    // 7. Multi-wildcard Like pruned via prefix on FrseBlockRef
+    // 7. Multi-wildcard Like pruned via prefix on FrsePage
     let arr = fresh_frse()?;
+    assert!(!arr.as_::<Frse>().data().page().prune().might_contain_like(b"zzz%foo"));
     let pat = ConstantArray::new("zzz%foo", arr.len()).into_array();
     let actual_like = Like::try_new(arr.clone(), pat.clone(), LikeOptions::default())?.into_array();
     let expected_like = Like::try_new(raw, pat, LikeOptions::default())?.into_array();
     assert_arrays_eq!(actual_like, expected_like, &mut ctx);
-    assert!(arr.as_::<Frse>().data().block_if_loaded().is_none());
 
     Ok(())
 }
@@ -1001,7 +849,7 @@ fn test_whole_dictionary_scalar_fn_pushdown_and_native_bypass() -> VortexResult<
     let mut ctx = SESSION.create_execution_ctx();
     let raw = whole_dict_mixed_strings(128).into_array();
     let encoded = compress_frse(&raw, &mut ctx)?;
-    assert!(encoded.data().block()?.as_whole_dictionary().is_some());
+    assert!(encoded.data().page().whole_dictionary().is_some());
     let encoded_arr = encoded.into_array();
 
     // 1. Non-native unary ScalarFn (`Lower`) pushes down to DictArray over unique values.
@@ -1067,8 +915,8 @@ fn test_whole_dictionary_scalar_fn_pushdown_and_native_bypass() -> VortexResult<
         framed
             .as_::<Frse>()
             .data()
-            .block()?
-            .as_whole_dictionary()
+            .page()
+            .whole_dictionary()
             .is_none()
     );
     let framed_lower = ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![framed])?
@@ -1085,7 +933,7 @@ fn test_whole_dictionary_filter_and_take_dict_fast_path() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let raw = whole_dict_nullable_strings(256).into_array();
     let encoded = compress_frse(&raw, &mut ctx)?;
-    assert!(encoded.data().block()?.as_whole_dictionary().is_some());
+    assert!(encoded.data().page().whole_dictionary().is_some());
     let encoded_arr = encoded.into_array();
 
     // 1. Filter with true_count > dict_count (both high-selectivity >= 25% and sparse < 25%).
@@ -1124,7 +972,7 @@ fn test_whole_dictionary_filter_and_take_dict_fast_path() -> VortexResult<()> {
         .collect();
     let raw_u16 = VarBinViewArray::from_iter_str(large_dict_vals).into_array();
     let enc_u16 = compress_frse(&raw_u16, &mut ctx)?;
-    assert!(enc_u16.data().block()?.as_whole_dictionary().is_some());
+    assert!(enc_u16.data().page().whole_dictionary().is_some());
     let mask_u16 = Mask::from(BitBuffer::from_iter((0..1024).map(|i| i % 2 == 0)));
     let filtered_u16 = FilterArray::try_new(enc_u16.into_array(), mask_u16.clone())?
         .into_array()
@@ -1180,13 +1028,19 @@ fn test_whole_dictionary_zero_expansion_canonical() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let raw = whole_dict_mixed_strings(512).into_array();
     let encoded = compress_frse(&raw, &mut ctx)?;
-    let dict_bytes_len = encoded
+    let wd = encoded
         .data()
-        .block()?
-        .as_whole_dictionary()
-        .ok_or_else(|| vortex_err!("low-cardinality strings should encode as WholeDictionary"))?
-        .dictionary_data()
-        .len();
+        .page()
+        .whole_dictionary()
+        .ok_or_else(|| vortex_err!("low-cardinality strings should encode as WholeDictionary"))?;
+    let dict_bytes_len = if let Some(flat) = wd.dictionary_data() {
+        flat.len()
+    } else {
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        wd.materialize_dict(&mut data, &mut offsets);
+        data.len()
+    };
     let encoded_arr = encoded.into_array();
 
     // Unsliced + sliced + empty slice.
@@ -1249,7 +1103,7 @@ fn test_whole_dictionary_cached_dict_buffer_shared_across_ops() -> VortexResult<
 
     for raw in [utf8_raw, binary_raw] {
         let encoded = compress_frse(&raw, &mut ctx)?;
-        assert!(encoded.data().block()?.as_whole_dictionary().is_some());
+        assert!(encoded.data().page().whole_dictionary().is_some());
         let encoded_arr = encoded.into_array();
 
         // First canonicalization populates the cached dictionary buffer.
@@ -1463,12 +1317,8 @@ fn test_whole_dictionary_sparse_filter_and_take_trusted_parity() -> VortexResult
     }))
     .into_array();
     let encoded = compress_frse(&raw, &mut ctx)?.into_array();
-    // Roundtrip through wire bytes so the block loads via `from_bytes_trusted` with lazy anchors.
-    let fresh = || -> VortexResult<ArrayRef> {
-        let decoded = roundtrip_serde(&encoded)?;
-        assert!(decoded.as_::<Frse>().data().block_if_loaded().is_none());
-        Ok(decoded)
-    };
+    // Roundtrip through wire bytes so the page opens zero-copy via `open_trusted`.
+    let fresh = || -> VortexResult<ArrayRef> { roundtrip_serde(&encoded) };
 
     // 1. Sparse filter (true_count = 16 <= dict_size = 512): decodes directly to VarBinView
     // without taking the DictArray path.
@@ -1487,7 +1337,12 @@ fn test_whole_dictionary_sparse_filter_and_take_trusted_parity() -> VortexResult
     // Nullable WholeDictionary may include an extra empty-string entry for null rows.
     assert!(
         matches!(
-            arr_filter.as_::<Frse>().data().block()?.whole_dictionary_count(),
+            arr_filter
+                .as_::<Frse>()
+                .data()
+                .page()
+                .whole_dictionary()
+                .map(|wd| wd.dictionary_count() as usize),
             Some(c) if c >= dict_size
         ),
         "expected WholeDictionary with at least {dict_size} entries"
@@ -1567,7 +1422,6 @@ fn test_ilike_ascii_pattern_on_non_ascii_haystack_parity() -> VortexResult<()> {
     .into_array();
     let framed_cfg = CodecConfig::default().with_whole_dictionary(false);
     let ascii_framed = roundtrip_serde(&frse_compress(&ascii_raw, framed_cfg, &mut ctx)?)?;
-    assert!(ascii_framed.as_::<Frse>().data().block_if_loaded().is_none());
     let pat_arr = ConstantArray::new("%example.com/items/004%", ascii_raw.len()).into_array();
     let pushed = <Frse as vortex_functions::like::LikeKernel>::like(
         ascii_framed.as_::<Frse>(),
@@ -1580,8 +1434,8 @@ fn test_ilike_ascii_pattern_on_non_ascii_haystack_parity() -> VortexResult<()> {
         ascii_framed
             .as_::<Frse>()
             .data()
-            .block()?
-            .as_whole_dictionary()
+            .page()
+            .whole_dictionary()
             .is_none()
     );
     let expected = Like::try_new(ascii_raw, pat_arr, opts)?
@@ -1606,8 +1460,8 @@ fn test_ilike_ascii_pattern_on_non_ascii_haystack_parity() -> VortexResult<()> {
         unicode_wd_enc
             .as_::<Frse>()
             .data()
-            .block()?
-            .as_whole_dictionary()
+            .page()
+            .whole_dictionary()
             .is_some()
     );
     for negated in [false, true] {
@@ -1643,8 +1497,8 @@ fn test_whole_dictionary_append_to_builders_with_slices_and_mask() -> VortexResu
         encoded
             .as_::<Frse>()
             .data()
-            .block()?
-            .as_whole_dictionary()
+            .page()
+            .whole_dictionary()
             .is_some()
     );
 

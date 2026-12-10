@@ -34,8 +34,8 @@ impl ByteLengthKernel for Frse {
         let stop_u32 = u32::try_from(slice_stop)
             .map_err(|_| vortex_err!("FRSE slice_stop overflows u32"))?;
 
-        let block = array.data().block()?;
-        let rows = block.rows();
+        let page = array.data().page();
+        let rows = page.rows();
 
         let mut lengths = BufferMut::<u64>::with_capacity(len);
         const CHUNK: u32 = 1024;

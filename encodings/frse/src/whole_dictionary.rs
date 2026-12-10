@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use frse::WholeDictionaryExport;
+use frse::WholeDictView;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::IntoArray;
@@ -25,6 +25,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::OffsetBuilderPType;
 use vortex_array::validity::Validity;
+use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
@@ -36,14 +37,14 @@ use vortex_mask::MaskValues;
 use crate::Frse;
 use crate::FrseData;
 
-/// Stack chunk size for streaming `WholeDictionaryExport::unpack_ids_range` without heap
+/// Stack chunk size for streaming `WholeDictView::unpack_ids_range` without heap
 /// temporaries. Fits in L1 cache (4 KiB) and aligns with FRSE mini-block sizes.
 const UNPACK_CHUNK_LEN: usize = 1024;
 
 /// Narrow unsigned integer code width (`u8`, `u16`, or `u32`) for `WholeDictionary` IDs.
 trait DictCode: NativePType {
     fn unpack_range(
-        wd: WholeDictionaryExport<'_>,
+        wd: WholeDictView<'_>,
         range: Range<u32>,
         out: &mut [Self],
     ) -> Result<(), frse::FrseError>;
@@ -55,7 +56,7 @@ trait DictCode: NativePType {
 
 impl DictCode for u8 {
     fn unpack_range(
-        wd: WholeDictionaryExport<'_>,
+        wd: WholeDictView<'_>,
         range: Range<u32>,
         out: &mut [Self],
     ) -> Result<(), frse::FrseError> {
@@ -80,7 +81,7 @@ impl DictCode for u8 {
 
 impl DictCode for u16 {
     fn unpack_range(
-        wd: WholeDictionaryExport<'_>,
+        wd: WholeDictView<'_>,
         range: Range<u32>,
         out: &mut [Self],
     ) -> Result<(), frse::FrseError> {
@@ -105,7 +106,7 @@ impl DictCode for u16 {
 
 impl DictCode for u32 {
     fn unpack_range(
-        wd: WholeDictionaryExport<'_>,
+        wd: WholeDictView<'_>,
         range: Range<u32>,
         out: &mut [Self],
     ) -> Result<(), frse::FrseError> {
@@ -144,10 +145,19 @@ pub(crate) struct CachedDictViews {
 }
 
 impl CachedDictViews {
-    pub(crate) fn from_whole_dictionary(wd: WholeDictionaryExport<'_>) -> Self {
-        let dict_bytes = ByteBuffer::copy_from(wd.dictionary_data());
-        let (buffers, views) =
-            build_views_from_offsets(0, MAX_BUFFER_LEN, dict_bytes, wd.dictionary_offsets());
+    pub(crate) fn from_whole_dictionary(wire_bytes: &ByteBuffer, wd: WholeDictView<'_>) -> Self {
+        let (dict_bytes, offsets) = if let Some(flat_range) = wd.flat_bytes_range() {
+            let dict_bytes = wire_bytes.slice_with_alignment(flat_range, Alignment::of::<u8>());
+            let mut offsets = Vec::new();
+            let _ = wd.copy_flat_dictionary_offsets(&mut offsets);
+            (dict_bytes, offsets)
+        } else {
+            let mut data = Vec::new();
+            let mut offsets = Vec::new();
+            wd.materialize_dict(&mut data, &mut offsets);
+            (ByteBuffer::from(data), offsets)
+        };
+        let (buffers, views) = build_views_from_offsets(0, MAX_BUFFER_LEN, dict_bytes, &offsets);
         Self {
             buffers: Arc::from(buffers),
             views,
@@ -159,12 +169,12 @@ impl CachedDictViews {
 /// memoized dictionary views in `O(1)` after the first access.
 pub(crate) fn build_dictionary_values(
     data: &FrseData,
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     dtype: &DType,
 ) -> VortexResult<ArrayRef> {
     let cached = data.dict_views(wd)?;
     // SAFETY: `cached.views` were built by `build_views_from_offsets` over `cached.buffers`,
-    // and every anchor in `WholeDictionaryExport` is a valid non-null entry of `dtype`.
+    // and every anchor in `WholeDictView` is a valid non-null entry of `dtype`.
     Ok(unsafe {
         VarBinViewArray::new_unchecked(
             cached.views.clone(),
@@ -178,7 +188,7 @@ pub(crate) fn build_dictionary_values(
 
 fn unpack_slice_codes_typed<T: DictCode>(
     array: ArrayView<'_, Frse>,
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     validity: Validity,
 ) -> VortexResult<ArrayRef> {
     let len = array.len();
@@ -195,7 +205,7 @@ fn unpack_slice_codes_typed<T: DictCode>(
 /// otherwise) without intermediate `u32` staging buffers.
 pub(crate) fn unpack_slice_codes(
     array: ArrayView<'_, Frse>,
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     validity: Validity,
 ) -> VortexResult<ArrayRef> {
     dispatch_dict_code!(wd.dictionary_count(), T => {
@@ -205,7 +215,7 @@ pub(crate) fn unpack_slice_codes(
 
 fn filter_codes_typed<T: DictCode>(
     array: ArrayView<'_, Frse>,
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     values: &MaskValues,
     validity: Validity,
 ) -> VortexResult<ArrayRef> {
@@ -278,7 +288,7 @@ fn filter_codes_typed<T: DictCode>(
 /// unsigned integer [`PrimitiveArray`] with a single output allocation.
 pub(crate) fn filter_whole_dictionary_codes(
     array: ArrayView<'_, Frse>,
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     values: &MaskValues,
     validity: Validity,
 ) -> VortexResult<ArrayRef> {
@@ -288,7 +298,7 @@ pub(crate) fn filter_whole_dictionary_codes(
 }
 
 fn take_codes_typed<T: DictCode>(
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     row_ids: &[u32],
     valid_positions: Option<&[usize]>,
     out_len: usize,
@@ -324,7 +334,7 @@ fn take_codes_typed<T: DictCode>(
 /// Gather dictionary IDs for `row_ids` directly into the narrowest unsigned integer
 /// [`PrimitiveArray`] with a single output allocation.
 pub(crate) fn take_whole_dictionary_codes(
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     row_ids: &[u32],
     valid_positions: Option<&[usize]>,
     out_len: usize,
@@ -338,7 +348,7 @@ pub(crate) fn take_whole_dictionary_codes(
 /// Convert a `WholeDictionary` [`Frse`] array slice into a Vortex [`DictArray`].
 pub(crate) fn whole_dictionary_to_dict_array(
     array: ArrayView<'_, Frse>,
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
 ) -> VortexResult<DictArray> {
     let values = build_dictionary_values(array.data(), wd, array.dtype())?;
     let validity = array.array().validity()?;
@@ -347,7 +357,7 @@ pub(crate) fn whole_dictionary_to_dict_array(
 }
 
 fn gather_views_typed<T: DictCode>(
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     range: Range<u32>,
     anchor_views: &[BinaryView],
     views: &mut BufferMut<BinaryView>,
@@ -378,7 +388,7 @@ fn gather_views_typed<T: DictCode>(
 /// sharing the memoized dictionary byte buffer(s).
 pub(crate) fn canonicalize_whole_dictionary(
     array: ArrayView<'_, Frse>,
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     validity: Validity,
 ) -> VortexResult<ArrayRef> {
     let cached = array.data().dict_views(wd)?;
@@ -405,7 +415,7 @@ pub(crate) fn canonicalize_whole_dictionary(
 }
 
 fn append_views_typed<T: DictCode>(
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     range: Range<u32>,
     len: usize,
     buffers: Vec<ByteBuffer>,
@@ -424,7 +434,7 @@ fn append_views_typed<T: DictCode>(
 /// memoized dictionary buffers once and gathering views without string decompression or byte copies.
 pub(crate) fn append_whole_dictionary_to_varbinview(
     array: ArrayView<'_, Frse>,
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     validity: &Mask,
     builder: &mut VarBinViewBuilder,
 ) -> VortexResult<()> {
@@ -446,25 +456,46 @@ pub(crate) fn append_whole_dictionary_to_varbinview(
 /// scratch allocation.
 pub(crate) fn append_whole_dictionary_to_varbin<O: OffsetBuilderPType>(
     array: ArrayView<'_, Frse>,
-    wd: WholeDictionaryExport<'_>,
+    wd: WholeDictView<'_>,
     validity: &Mask,
     builder: &mut VarBinBuilder<O>,
 ) -> VortexResult<()> {
     if array.is_empty() {
         return Ok(());
     }
-    let dict_data = wd.dictionary_data();
-    let dict_offsets = wd.dictionary_offsets();
     let range = array.data().slice_u32_range()?;
     let mut row_idx = 0usize;
+    if wd.flat_bytes_range().is_some() {
+        let ControlFlow::Continue(()) = wd
+            .try_for_each_id_chunk(range, |ids| {
+                for &id in ids {
+                    if validity.value(row_idx) {
+                        let entry = wd
+                            .flat_dictionary_entry(id)
+                            .expect("dictionary id in bounds for WholeDictView")
+                            .expect("flat dictionary entry");
+                        builder.append_value(entry);
+                    } else {
+                        builder.append_null();
+                    }
+                    row_idx += 1;
+                }
+                ControlFlow::<std::convert::Infallible>::Continue(())
+            })
+            .map_err(|e| vortex_err!("FRSE WholeDictionary try_for_each_id_chunk failed: {e}"))?;
+        return Ok(());
+    }
+
+    let mut dict_data = Vec::new();
+    let mut dict_offsets = Vec::new();
+    wd.materialize_dict(&mut dict_data, &mut dict_offsets);
     let ControlFlow::Continue(()) = wd
         .try_for_each_id_chunk(range, |ids| {
             for &id in ids {
                 if validity.value(row_idx) {
-                    let idx = id as usize;
-                    let start = dict_offsets[idx] as usize;
-                    let end = dict_offsets[idx + 1] as usize;
-                    builder.append_value(&dict_data[start..end]);
+                    let s = dict_offsets[id as usize] as usize;
+                    let e = dict_offsets[id as usize + 1] as usize;
+                    builder.append_value(&dict_data[s..e]);
                 } else {
                     builder.append_null();
                 }

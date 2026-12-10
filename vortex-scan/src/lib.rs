@@ -43,10 +43,7 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use selection::Selection;
-use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::arrays::Dict;
-use vortex_array::arrays::dict::TakeExecuteAdaptor;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -275,11 +272,6 @@ pub trait Partition: 'static + Send {
 pub fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_execute(arrays::shared::Shared);
-    kernels.register_execute_parent_kernel(
-        Dict.id(),
-        arrays::shared::Shared,
-        TakeExecuteAdaptor(arrays::shared::Shared),
-    );
     kernels.register_scalar_fn(row_idx::RowIdx);
 }
 

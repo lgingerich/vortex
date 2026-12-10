@@ -132,9 +132,6 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     /// Classifies the concrete vtable independently of its logical dtype or encoding ID.
     fn canonical_kind(&self) -> Option<CanonicalKind>;
 
-    /// Whether this encoding's filter kernels consume [`ExecutionCtx::selection_mask`].
-    fn supports_selection_mask(&self) -> bool;
-
     /// Returns the [`Validity`] of the array.
     fn validity(&self, this: &ArrayRef) -> VortexResult<Validity>;
 
@@ -315,10 +312,6 @@ mod private {
 impl<V: VTable> DynArrayData for ArrayData<V> {
     fn canonical_kind(&self) -> Option<CanonicalKind> {
         CanonicalKind::of::<V>()
-    }
-
-    fn supports_selection_mask(&self) -> bool {
-        self.vtable.supports_selection_mask()
     }
 
     fn as_any(&self) -> &dyn Any {

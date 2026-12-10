@@ -57,11 +57,11 @@ pub fn frse_compress(
     };
 
     let codec = FrseCodec::with_config(config);
-    let block = codec
-        .encode_with(input)
+    let buf = codec
+        .encode_with_buf(input)
         .map_err(|e| vortex_err!("FRSE encoding failed: {e}"))?;
-    let wire_bytes = wire_bytes_to_buffer(&block.to_bytes());
-    let data = FrseData::from_block(wire_bytes, block);
+    let wire_bytes = wire_bytes_to_buffer(&buf.into_inner());
+    let data = FrseData::from_buf(wire_bytes)?;
     let encoded = Frse::try_new(array.dtype().clone(), data, validity)?;
     Ok(encoded.into_array())
 }

@@ -51,14 +51,7 @@ impl CastReduce for Frse {
             return Ok(None);
         }
 
-        let block = array.data().block()?;
-        let Some(dict_len) = block.whole_dictionary_count() else {
-            return Ok(None);
-        };
-        if dict_len == 0 || dict_len >= array.len() {
-            return Ok(None);
-        }
-        let Some(wd) = block.as_whole_dictionary() else {
+        let Some(wd) = array.data().whole_dictionary_for_len(array.len(), false) else {
             return Ok(None);
         };
 

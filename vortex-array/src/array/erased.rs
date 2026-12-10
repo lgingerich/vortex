@@ -424,12 +424,6 @@ impl ArrayRef {
         self.0.data.validity(self)
     }
 
-    /// Whether this encoding's filter kernels consume [`ExecutionCtx::selection_mask`] directly
-    /// in the compressed domain.
-    pub fn supports_selection_mask(&self) -> bool {
-        self.0.data.supports_selection_mask()
-    }
-
     /// Writes the array into the canonical builder.
     ///
     /// If this returns `Err`, the builder's contents are unspecified and callers must discard it

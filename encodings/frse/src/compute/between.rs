@@ -15,10 +15,8 @@ use vortex_functions::between::BetweenOptions;
 use vortex_functions::between::StrictComparison;
 
 use crate::Frse;
-use crate::compute::BlockSelectionMask;
-use crate::compute::run_block_filter;
+use crate::compute::run_page_filter;
 use crate::compute::scalar_bytes;
-use crate::compute::selection_mask_for_block;
 
 impl BetweenKernel for Frse {
     fn between(
@@ -26,7 +24,7 @@ impl BetweenKernel for Frse {
         lower: &ArrayRef,
         upper: &ArrayRef,
         options: &BetweenOptions,
-        ctx: &mut ExecutionCtx,
+        _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let (Some(lower_const), Some(upper_const)) = (lower.as_constant(), upper.as_constant())
         else {
@@ -48,14 +46,6 @@ impl BetweenKernel for Frse {
             ));
         }
 
-        let sel_mask = selection_mask_for_block(array, ctx);
-        if matches!(sel_mask, BlockSelectionMask::AllFalse) {
-            return Ok(Some(
-                BoolArray::new(BitBuffer::new_unset(array.len()), validity).into_array(),
-            ));
-        }
-        let sel_words = sel_mask.as_words();
-
         let lower_bound = match options.lower_strict {
             StrictComparison::Strict => Bound::Excluded(lower_bytes.as_slice()),
             StrictComparison::NonStrict => Bound::Included(lower_bytes.as_slice()),
@@ -65,17 +55,14 @@ impl BetweenKernel for Frse {
             StrictComparison::NonStrict => Bound::Included(upper_bytes.as_slice()),
         };
 
-        let Some(block) = array.data().block_unless_pruned(
-            |r| r.might_contain_range(lower_bound, upper_bound),
-            |b| b.might_contain_range(lower_bound, upper_bound),
-        )?
-        else {
+        let page = array.data().page();
+        if !page.prune().might_contain_range(lower_bound, upper_bound) {
             return Ok(Some(
                 BoolArray::new(BitBuffer::new_unset(array.len()), validity).into_array(),
             ));
-        };
+        }
 
-        let bits = run_block_filter(array, block, sel_words, "between", |filter, words| {
+        let bits = run_page_filter(array, page, "between", |filter, words| {
             filter.between(lower_bound, upper_bound, words)
         })?;
 

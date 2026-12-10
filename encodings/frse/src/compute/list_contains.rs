@@ -14,17 +14,15 @@ use vortex_functions::list_contains::PreparedSet;
 use vortex_functions::list_contains::PreparedSetData;
 
 use crate::Frse;
-use crate::compute::BlockSelectionMask;
-use crate::compute::run_block_filter;
+use crate::compute::run_page_filter;
 use crate::compute::scalar_bytes;
-use crate::compute::selection_mask_for_block;
 
 impl ListContainsElementKernel for Frse {
     fn list_contains(
         list: &ArrayRef,
         element: ArrayView<'_, Self>,
         options: &MembershipOptions,
-        ctx: &mut ExecutionCtx,
+        _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let prepared = PreparedSet::set_of(list);
         let Some(list_scalar) = prepared.map(PreparedSetData::list).or_else(|| {
@@ -86,27 +84,10 @@ impl ListContainsElementKernel for Frse {
                 .map(Some);
         }
 
-        let sel_mask = selection_mask_for_block(element, ctx);
-        if matches!(sel_mask, BlockSelectionMask::AllFalse) {
-            return options
-                .result_from_bits(
-                    BitBuffer::new_unset(element.len()),
-                    needle_validity,
-                    list_scalar.dtype(),
-                    element.dtype(),
-                    is_empty_list,
-                    has_null_element,
-                )
-                .map(Some);
-        }
-        let sel_words = sel_mask.as_words();
-
+        let page = element.data().page();
+        let pruner = page.prune();
         let needle_slices: Vec<&[u8]> = needles_owned.iter().map(Vec::as_slice).collect();
-        let Some(block) = element.data().block_unless_pruned(
-            |r| needle_slices.iter().any(|n| r.might_contain(n)),
-            |b| needle_slices.iter().any(|n| b.might_contain(n)),
-        )?
-        else {
+        if !needle_slices.iter().any(|n| pruner.might_contain(n)) {
             return options
                 .all_false_result(
                     element.len(),
@@ -117,9 +98,9 @@ impl ListContainsElementKernel for Frse {
                     has_null_element,
                 )
                 .map(Some);
-        };
+        }
 
-        let bits = run_block_filter(element, block, sel_words, "in_values", |filter, words| {
+        let bits = run_page_filter(element, page, "in_values", |filter, words| {
             filter.in_values(&needle_slices, words)
         })?;
 

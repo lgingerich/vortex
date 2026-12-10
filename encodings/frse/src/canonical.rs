@@ -27,14 +27,13 @@ pub(crate) fn decode_frse_slice(array: ArrayView<'_, Frse>) -> VortexResult<(Vec
     if len == 0 {
         return Ok((Vec::new(), vec![0]));
     }
-    let block = data.block()?;
+    let page = data.page();
     let mut out_bytes = Vec::new();
     let mut offsets = Vec::new();
     if data.is_unsliced() {
-        block.decode().all(&mut out_bytes, &mut offsets);
+        page.decode().all(&mut out_bytes, &mut offsets);
     } else {
-        block
-            .decode()
+        page.decode()
             .range(data.slice_u32_range()?, &mut out_bytes, &mut offsets)
             .map_err(|e| vortex_err!("FRSE range decode failed: {e}"))?;
     }
@@ -59,11 +58,7 @@ pub(super) fn canonicalize_frse(
         });
     }
 
-    let block = array.data().block()?;
-    if let Some(wd) = array
-        .data()
-        .whole_dictionary_for_len(block, array.len(), true)
-    {
+    if let Some(wd) = array.data().whole_dictionary_for_len(array.len(), true) {
         return canonicalize_whole_dictionary(array, wd, validity);
     }
 

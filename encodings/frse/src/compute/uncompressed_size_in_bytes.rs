@@ -54,23 +54,17 @@ fn uncompressed_size(frse: ArrayView<'_, Frse>, ctx: &mut ExecutionCtx) -> Vorte
     match &validity {
         Mask::AllTrue(_) => {
             if len > 0 {
-                let block = frse.data().block()?;
+                let page = frse.data().page();
                 let mut lengths = [0u32; CHUNK];
-                accumulate_range_bytes(block, slice_start, 0..len, &mut lengths, &mut data_bytes)?;
+                accumulate_range_bytes(page, slice_start, 0..len, &mut lengths, &mut data_bytes)?;
             }
         }
         Mask::AllFalse(_) => {}
         Mask::Values(values) => {
-            let block = frse.data().block()?;
+            let page = frse.data().page();
             let mut lengths = [0u32; CHUNK];
             for &(start, end) in values.slices() {
-                accumulate_range_bytes(
-                    block,
-                    slice_start,
-                    start..end,
-                    &mut lengths,
-                    &mut data_bytes,
-                )?;
+                accumulate_range_bytes(page, slice_start, start..end, &mut lengths, &mut data_bytes)?;
             }
         }
     }
@@ -83,13 +77,13 @@ fn uncompressed_size(frse: ArrayView<'_, Frse>, ctx: &mut ExecutionCtx) -> Vorte
 }
 
 fn accumulate_range_bytes(
-    block: &frse::FrseBlock,
+    page: frse::FrsePage<'_>,
     slice_start: usize,
     range: std::ops::Range<usize>,
     buf: &mut [u32],
     data_bytes: &mut usize,
 ) -> VortexResult<()> {
-    let rows = block.rows();
+    let rows = page.rows();
     let chunk_cap = buf.len();
     let mut pos = range.start;
     while pos < range.end {

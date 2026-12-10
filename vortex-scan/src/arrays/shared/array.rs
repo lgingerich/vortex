@@ -102,10 +102,6 @@ impl SharedData {
             async_compute_lock: Arc::new(AsyncMutex::new(())),
         }
     }
-
-    pub(crate) fn cached_result(&self) -> Option<&SharedVortexResult<ArrayRef>> {
-        self.cached.get()
-    }
 }
 
 impl Default for SharedData {

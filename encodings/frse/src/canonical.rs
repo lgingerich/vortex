@@ -11,7 +11,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::varbinview::build_views::MAX_BUFFER_LEN;
-use vortex_array::arrays::varbinview::build_views::build_views;
+use vortex_array::arrays::varbinview::build_views::build_views_from_offsets;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -33,13 +33,9 @@ pub(crate) fn decode_frse_slice(array: ArrayView<'_, Frse>) -> VortexResult<(Vec
     if data.is_unsliced() {
         block.decode().all(&mut out_bytes, &mut offsets);
     } else {
-        let start = u32::try_from(data.slice_start())
-            .map_err(|_| vortex_err!("FRSE slice_start overflows u32"))?;
-        let stop = u32::try_from(data.slice_stop())
-            .map_err(|_| vortex_err!("FRSE slice_stop overflows u32"))?;
         block
             .decode()
-            .range(start..stop, &mut out_bytes, &mut offsets)
+            .range(data.slice_u32_range()?, &mut out_bytes, &mut offsets)
             .map_err(|e| vortex_err!("FRSE range decode failed: {e}"))?;
     }
     Ok((out_bytes, offsets))
@@ -72,8 +68,8 @@ pub(super) fn canonicalize_frse(
     }
 
     let (out_bytes, offsets) = decode_frse_slice(array)?;
-    let lengths: Vec<u32> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
-    let (buffers, views) = build_views(0, MAX_BUFFER_LEN, ByteBuffer::from(out_bytes), &lengths);
+    let (buffers, views) =
+        build_views_from_offsets(0, MAX_BUFFER_LEN, ByteBuffer::from(out_bytes), &offsets);
     Ok(unsafe {
         VarBinViewArray::new_unchecked(views, Arc::from(buffers), array.dtype().clone(), validity)
             .into_array()

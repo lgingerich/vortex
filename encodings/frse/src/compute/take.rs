@@ -14,6 +14,7 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::TakeExecute;
 use vortex_array::arrays::varbinview::build_views::MAX_BUFFER_LEN;
 use vortex_array::arrays::varbinview::build_views::build_views;
+use vortex_array::arrays::varbinview::build_views::build_views_from_offsets;
 use vortex_array::match_each_integer_ptype;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
@@ -98,22 +99,18 @@ impl TakeExecute for Frse {
             .indices(&row_ids, &mut out_bytes, &mut offsets)
             .map_err(|e| vortex_err!("FRSE take decode failed: {e}"))?;
 
-        let lengths = match valid_positions {
-            None => offsets
-                .windows(2)
-                .map(|w| w[1] - w[0])
-                .collect::<Vec<u32>>(),
+        let (buffers, views) = match valid_positions {
+            None => {
+                build_views_from_offsets(0, MAX_BUFFER_LEN, ByteBuffer::from(out_bytes), &offsets)
+            }
             Some(positions) => {
                 let mut lengths = vec![0u32; indices_prim.len()];
                 for (k, &pos) in positions.iter().enumerate() {
                     lengths[pos] = offsets[k + 1] - offsets[k];
                 }
-                lengths
+                build_views(0, MAX_BUFFER_LEN, ByteBuffer::from(out_bytes), &lengths)
             }
         };
-
-        let (buffers, views) =
-            build_views(0, MAX_BUFFER_LEN, ByteBuffer::from(out_bytes), &lengths);
         Ok(Some(
             unsafe { VarBinViewArray::new_unchecked(views, Arc::from(buffers), dtype, validity) }
                 .into_array(),

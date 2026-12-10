@@ -22,13 +22,11 @@ mod whole_dictionary;
 
 pub use array::*;
 pub use compress::*;
-pub use frse::AnchorMode;
 pub use frse::CodecConfig;
-pub use frse::CodecError;
+pub use frse::DecodeOptions;
 pub use frse::FrseBlock;
 pub use frse::FrseCodec;
-pub use frse::ReadOptions;
-pub use frse::ResidualMode;
+pub use frse::FrseError;
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::is_constant::IsConstant;

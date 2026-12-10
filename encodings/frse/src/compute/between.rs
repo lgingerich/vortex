@@ -10,14 +10,13 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
 use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
-use vortex_error::vortex_err;
 use vortex_functions::between::BetweenKernel;
 use vortex_functions::between::BetweenOptions;
 use vortex_functions::between::StrictComparison;
 
 use crate::Frse;
 use crate::compute::BlockSelectionMask;
-use crate::compute::bitmap_to_bit_buffer;
+use crate::compute::run_block_filter;
 use crate::compute::scalar_bytes;
 use crate::compute::selection_mask_for_block;
 
@@ -68,7 +67,7 @@ impl BetweenKernel for Frse {
 
         let Some(block) = array.data().block_unless_pruned(
             |r| r.might_contain_range(lower_bound, upper_bound),
-            |b| b.prune().might_contain_range(lower_bound, upper_bound),
+            |b| b.might_contain_range(lower_bound, upper_bound),
         )?
         else {
             return Ok(Some(
@@ -76,15 +75,9 @@ impl BetweenKernel for Frse {
             ));
         };
 
-        let mut words = Vec::new();
-        let mut filter = block.filter();
-        if let Some(sel) = sel_words {
-            filter = filter.with_selection_mask(sel);
-        }
-        filter
-            .between(lower_bound, upper_bound, &mut words)
-            .map_err(|e| vortex_err!("FRSE between filter failed: {e}"))?;
-        let bits = bitmap_to_bit_buffer(array, words);
+        let bits = run_block_filter(array, block, sel_words, "between", |filter, words| {
+            filter.between(lower_bound, upper_bound, words)
+        })?;
 
         Ok(Some(BoolArray::new(bits, validity).into_array()))
     }

@@ -4,6 +4,8 @@
 //! Helpers for exposing FRSE `WholeDictionary` blocks as Vortex [`DictArray`]s and
 //! zero-expansion [`VarBinViewArray`]s.
 
+use std::ops::ControlFlow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use frse::WholeDictionaryExport;
@@ -72,79 +74,36 @@ pub(crate) fn build_dictionary_values(
     })
 }
 
-fn slice_u32_bounds(data: &FrseData) -> VortexResult<(u32, u32)> {
-    let start = u32::try_from(data.slice_start())
-        .map_err(|_| vortex_err!("FRSE slice_start overflows u32"))?;
-    let stop = u32::try_from(data.slice_stop())
-        .map_err(|_| vortex_err!("FRSE slice_stop overflows u32"))?;
-    Ok((start, stop))
-}
-
-fn unpack_slice_codes_typed<T: NativePType>(
-    array: ArrayView<'_, Frse>,
-    wd: WholeDictionaryExport<'_>,
-    validity: Validity,
-    cast_id: impl Fn(u32) -> T,
-) -> VortexResult<ArrayRef> {
-    let len = array.len();
-    let mut codes = BufferMut::<T>::with_capacity(len);
-    if len > 0 {
-        let (start, stop) = slice_u32_bounds(array.data())?;
-        let mut scratch = [0u32; UNPACK_CHUNK_LEN];
-        let mut pos = start;
-        while pos < stop {
-            let chunk_len = ((stop - pos) as usize).min(UNPACK_CHUNK_LEN);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "chunk_len <= UNPACK_CHUNK_LEN <= u32::MAX"
-            )]
-            let chunk_end = pos + chunk_len as u32;
-            wd.unpack_ids_range(pos..chunk_end, &mut scratch[..chunk_len])
-                .map_err(|e| vortex_err!("FRSE WholeDictionary unpack_ids_range failed: {e}"))?;
-            codes.extend(scratch[..chunk_len].iter().map(|&id| cast_id(id)));
-            pos = chunk_end;
-        }
-    }
-    Ok(PrimitiveArray::new(codes.freeze(), validity).into_array())
-}
-
 /// Unpack dictionary IDs for `array`'s logical slice directly into the narrowest unsigned integer
 /// [`PrimitiveArray`] (`u8` when `dict_count <= 256`, `u16` when `dict_count <= 65536`, `u32`
-/// otherwise) without intermediate `Vec<u32>` allocations.
+/// otherwise) without intermediate `u32` staging buffers.
 pub(crate) fn unpack_slice_codes(
     array: ArrayView<'_, Frse>,
     wd: WholeDictionaryExport<'_>,
     validity: Validity,
 ) -> VortexResult<ArrayRef> {
+    let len = array.len();
     let dict_count = wd.dictionary_count();
     if dict_count <= u32::from(u8::MAX) + 1 {
-        unpack_slice_codes_typed(array, wd, validity, |id| {
-            debug_assert!(id < dict_count);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "dict_count <= 256 guarantees id fits in u8"
-            )]
-            {
-                id as u8
-            }
-        })
+        let mut ids = vec![0u8; len];
+        if len > 0 {
+            wd.unpack_ids_u8_range(array.data().slice_u32_range()?, &mut ids)
+                .map_err(|e| vortex_err!("FRSE WholeDictionary unpack_ids_u8_range failed: {e}"))?;
+        }
+        Ok(PrimitiveArray::new(Buffer::from(ids), validity).into_array())
     } else if dict_count <= u32::from(u16::MAX) + 1 {
-        unpack_slice_codes_typed(array, wd, validity, |id| {
-            debug_assert!(id < dict_count);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "dict_count <= 65536 guarantees id fits in u16"
-            )]
-            {
-                id as u16
-            }
-        })
+        let mut ids = vec![0u16; len];
+        if len > 0 {
+            wd.unpack_ids_u16_range(array.data().slice_u32_range()?, &mut ids)
+                .map_err(|e| {
+                    vortex_err!("FRSE WholeDictionary unpack_ids_u16_range failed: {e}")
+                })?;
+        }
+        Ok(PrimitiveArray::new(Buffer::from(ids), validity).into_array())
     } else {
-        let len = array.len();
         let mut ids = vec![0u32; len];
         if len > 0 {
-            let (start, stop) = slice_u32_bounds(array.data())?;
-            wd.unpack_ids_range(start..stop, &mut ids)
+            wd.unpack_ids_range(array.data().slice_u32_range()?, &mut ids)
                 .map_err(|e| vortex_err!("FRSE WholeDictionary unpack_ids_range failed: {e}"))?;
         }
         Ok(PrimitiveArray::new(Buffer::from(ids), validity).into_array())
@@ -156,16 +115,17 @@ fn filter_codes_typed<T: NativePType>(
     wd: WholeDictionaryExport<'_>,
     values: &MaskValues,
     validity: Validity,
+    mut unpack_range: impl FnMut(Range<u32>, &mut [T]) -> Result<(), frse::FrseError>,
     cast_id: impl Fn(u32) -> T,
 ) -> VortexResult<ArrayRef> {
     let true_count = values.true_count();
     let array_len = array.len();
-    let (slice_start, _slice_stop) = slice_u32_bounds(array.data())?;
+    let slice_start = array.data().slice_u32_range()?.start;
     let mut codes = BufferMut::<T>::with_capacity(true_count);
 
     if true_count.saturating_mul(4) >= array_len {
         let slices = values.slices();
-        let mut scratch = [0u32; UNPACK_CHUNK_LEN];
+        let mut scratch = [T::default(); UNPACK_CHUNK_LEN];
         let mut chunk_rel_start = 0usize;
         let mut slice_idx = 0usize;
 
@@ -186,7 +146,7 @@ fn filter_codes_typed<T: NativePType>(
                 reason = "slice_start + chunk_rel_end <= slice_stop <= u32::MAX"
             )]
             let abs_end = slice_start + chunk_rel_end as u32;
-            wd.unpack_ids_range(abs_start..abs_end, &mut scratch[..chunk_len])
+            unpack_range(abs_start..abs_end, &mut scratch[..chunk_len])
                 .map_err(|e| vortex_err!("FRSE WholeDictionary unpack_ids_range failed: {e}"))?;
 
             while slice_idx < slices.len() {
@@ -196,7 +156,7 @@ fn filter_codes_typed<T: NativePType>(
                 }
                 let lo = s.max(chunk_rel_start) - chunk_rel_start;
                 let hi = e.min(chunk_rel_end) - chunk_rel_start;
-                codes.extend(scratch[lo..hi].iter().map(|&id| cast_id(id)));
+                codes.extend_from_slice(&scratch[lo..hi]);
                 if e <= chunk_rel_end {
                     slice_idx += 1;
                 } else {
@@ -232,29 +192,50 @@ pub(crate) fn filter_whole_dictionary_codes(
 ) -> VortexResult<ArrayRef> {
     let dict_count = wd.dictionary_count();
     if dict_count <= u32::from(u8::MAX) + 1 {
-        filter_codes_typed(array, wd, values, validity, |id| {
-            debug_assert!(id < dict_count);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "dict_count <= 256 guarantees id fits in u8"
-            )]
-            {
-                id as u8
-            }
-        })
+        filter_codes_typed(
+            array,
+            wd,
+            values,
+            validity,
+            |range, out| wd.unpack_ids_u8_range(range, out),
+            |id| {
+                debug_assert!(id < dict_count);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "dict_count <= 256 guarantees id fits in u8"
+                )]
+                {
+                    id as u8
+                }
+            },
+        )
     } else if dict_count <= u32::from(u16::MAX) + 1 {
-        filter_codes_typed(array, wd, values, validity, |id| {
-            debug_assert!(id < dict_count);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "dict_count <= 65536 guarantees id fits in u16"
-            )]
-            {
-                id as u16
-            }
-        })
+        filter_codes_typed(
+            array,
+            wd,
+            values,
+            validity,
+            |range, out| wd.unpack_ids_u16_range(range, out),
+            |id| {
+                debug_assert!(id < dict_count);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "dict_count <= 65536 guarantees id fits in u16"
+                )]
+                {
+                    id as u16
+                }
+            },
+        )
     } else {
-        filter_codes_typed(array, wd, values, validity, |id| id)
+        filter_codes_typed(
+            array,
+            wd,
+            values,
+            validity,
+            |range, out| wd.unpack_ids_range(range, out),
+            |id| id,
+        )
     }
 }
 
@@ -352,25 +333,12 @@ pub(crate) fn canonicalize_whole_dictionary(
     let len = array.len();
     let mut views = BufferMut::<BinaryView>::with_capacity(len);
     if len > 0 {
-        let (start, stop) = slice_u32_bounds(array.data())?;
-        let mut scratch = [0u32; UNPACK_CHUNK_LEN];
-        let mut pos = start;
-        while pos < stop {
-            let chunk_len = ((stop - pos) as usize).min(UNPACK_CHUNK_LEN);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "chunk_len <= UNPACK_CHUNK_LEN <= u32::MAX"
-            )]
-            let chunk_end = pos + chunk_len as u32;
-            wd.unpack_ids_range(pos..chunk_end, &mut scratch[..chunk_len])
-                .map_err(|e| vortex_err!("FRSE WholeDictionary unpack_ids_range failed: {e}"))?;
-            views.extend(
-                scratch[..chunk_len]
-                    .iter()
-                    .map(|&id| anchor_views[id as usize]),
-            );
-            pos = chunk_end;
-        }
+        let ControlFlow::Continue(()) = wd
+            .try_for_each_id_chunk(array.data().slice_u32_range()?, |ids| {
+                views.extend(ids.iter().map(|&id| anchor_views[id as usize]));
+                ControlFlow::<std::convert::Infallible>::Continue(())
+            })
+            .map_err(|e| vortex_err!("FRSE WholeDictionary try_for_each_id_chunk failed: {e}"))?;
     }
     // SAFETY: Every gathered view came from `build_views_from_offsets` over `cached.buffers`, and
     // `views.len() == array.len()` matches `validity`.

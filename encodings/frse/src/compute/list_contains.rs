@@ -8,7 +8,6 @@ use vortex_array::arrays::Constant;
 use vortex_array::dtype::DType;
 use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
-use vortex_error::vortex_err;
 use vortex_functions::list_contains::ListContainsElementKernel;
 use vortex_functions::list_contains::MembershipOptions;
 use vortex_functions::list_contains::PreparedSet;
@@ -16,7 +15,7 @@ use vortex_functions::list_contains::PreparedSetData;
 
 use crate::Frse;
 use crate::compute::BlockSelectionMask;
-use crate::compute::bitmap_to_bit_buffer;
+use crate::compute::run_block_filter;
 use crate::compute::scalar_bytes;
 use crate::compute::selection_mask_for_block;
 
@@ -105,10 +104,7 @@ impl ListContainsElementKernel for Frse {
         let needle_slices: Vec<&[u8]> = needles_owned.iter().map(Vec::as_slice).collect();
         let Some(block) = element.data().block_unless_pruned(
             |r| needle_slices.iter().any(|n| r.might_contain(n)),
-            |b| {
-                let pruner = b.prune();
-                needle_slices.iter().any(|n| pruner.might_contain(n))
-            },
+            |b| needle_slices.iter().any(|n| b.might_contain(n)),
         )?
         else {
             return options
@@ -123,15 +119,9 @@ impl ListContainsElementKernel for Frse {
                 .map(Some);
         };
 
-        let mut words = Vec::new();
-        let mut filter = block.filter();
-        if let Some(sel) = sel_words {
-            filter = filter.with_selection_mask(sel);
-        }
-        filter
-            .in_values(&needle_slices, &mut words)
-            .map_err(|e| vortex_err!("FRSE in_values filter failed: {e}"))?;
-        let bits = bitmap_to_bit_buffer(element, words);
+        let bits = run_block_filter(element, block, sel_words, "in_values", |filter, words| {
+            filter.in_values(&needle_slices, words)
+        })?;
 
         options
             .result_from_bits(

@@ -10,9 +10,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use frse::DecodeOptions;
 use frse::FrseBlock;
 use frse::FrseBlockRef;
-use frse::ReadOptions;
 use frse::WholeDictionaryExport;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
@@ -184,6 +184,15 @@ impl FrseData {
         self.slice_start..self.slice_stop
     }
 
+    /// Logical row range in the underlying FRSE block as `Range<u32>`.
+    pub(crate) fn slice_u32_range(&self) -> VortexResult<Range<u32>> {
+        let start = u32::try_from(self.slice_start)
+            .map_err(|_| vortex_err!("FRSE slice_start overflows u32"))?;
+        let stop = u32::try_from(self.slice_stop)
+            .map_err(|_| vortex_err!("FRSE slice_stop overflows u32"))?;
+        Ok(start..stop)
+    }
+
     /// Whether this array covers the full underlying FRSE block.
     pub fn is_unsliced(&self) -> bool {
         self.slice_start == 0 && self.slice_stop == self.unsliced_n_rows
@@ -237,7 +246,7 @@ impl FrseData {
             return Ok(block);
         }
         let parsed =
-            FrseBlock::from_bytes_trusted(self.wire_bytes().as_slice(), &ReadOptions::default())
+            FrseBlock::from_bytes_trusted(self.wire_bytes().as_slice(), &DecodeOptions::default())
                 .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
         vortex_ensure_eq!(
             parsed.row_count() as usize,
@@ -251,9 +260,11 @@ impl FrseData {
 
     /// Borrow a lightweight zero-copy [`FrseBlockRef`] over `wire_bytes`.
     pub fn block_ref(&self) -> VortexResult<FrseBlockRef<'_>> {
-        let block_ref =
-            FrseBlockRef::from_bytes_trusted(self.wire_bytes().as_slice(), &ReadOptions::default())
-                .map_err(|e| vortex_err!("Invalid FRSE block header: {e}"))?;
+        let block_ref = FrseBlockRef::from_bytes_trusted(
+            self.wire_bytes().as_slice(),
+            &DecodeOptions::default(),
+        )
+        .map_err(|e| vortex_err!("Invalid FRSE block header: {e}"))?;
         vortex_ensure_eq!(
             block_ref.row_count() as usize,
             self.unsliced_n_rows,
@@ -277,7 +288,7 @@ impl FrseData {
     }
 
     /// Prune using the zero-copy [`FrseBlockRef`] when unloaded, then materialize the
-    /// [`FrseBlock`] and re-check with its full [`frse::BlockPruner`] if not pruned.
+    /// [`FrseBlock`] and re-check with its block-level pruning methods if not pruned.
     ///
     /// Returns `Ok(None)` when either pruning stage proves no non-null row can match.
     pub(crate) fn block_unless_pruned(
@@ -333,10 +344,7 @@ impl<'a> FrsePruner<'a> {
     /// Borrow `(min, max)` non-null values if available without materializing a full block.
     pub(crate) fn value_min_max(&self) -> Option<(&[u8], &[u8])> {
         match self {
-            Self::Loaded(block) => {
-                let pruner = block.prune();
-                pruner.value_min().zip(pruner.value_max())
-            }
+            Self::Loaded(block) => block.value_min().zip(block.value_max()),
             Self::Borrowed { block_ref, .. } => block_ref.value_min().zip(block_ref.value_max()),
         }
     }

@@ -13,7 +13,6 @@ use vortex_compressor::scheme::DeferredEstimate;
 use vortex_error::VortexResult;
 use vortex_frse::CodecConfig;
 use vortex_frse::Frse;
-use vortex_frse::ResidualMode;
 use vortex_frse::frse_compress;
 
 use crate::ArrayAndStats;
@@ -70,23 +69,9 @@ impl Scheme for FrseScheme {
             let Ok(block) = frse.data().block() else {
                 return 0;
             };
-            let mut fixed: u64 = 11 + if block.has_checksum() { 4 } else { 0 };
-            if block.uses_external_seed() {
-                fixed += 16;
-            } else {
-                let sym_count = u64::from(block.symbol_count());
-                if sym_count > 0 {
-                    // Symbol table header (4 B) + 1 B length + ~4 B average phrase per symbol.
-                    fixed += 4 + sym_count * 5;
-                }
-            }
-            fixed += match block.residual_mode() {
-                ResidualMode::Nibble16 => 20,
-                ResidualMode::SkeletonNibble16 => 64,
-                ResidualMode::Radix64 => 68,
-                _ => 0,
-            };
-            fixed.min(frse.wire_bytes().len() as u64)
+            block
+                .fixed_overhead_bytes()
+                .min(frse.wire_bytes().len() as u64)
         })
     }
 
@@ -191,9 +176,13 @@ mod tests {
             .build();
         let compressed = compressor.compress(&input, &mut ctx)?;
         assert!(compressed.is::<Frse>());
-        assert_ne!(
-            compressed.as_::<Frse>().data().block()?.anchor_mode(),
-            vortex_frse::AnchorMode::WholeDictionary
+        assert!(
+            compressed
+                .as_::<Frse>()
+                .data()
+                .block()?
+                .as_whole_dictionary()
+                .is_none()
         );
         assert_arrays_eq!(compressed, input, &mut ctx);
         Ok(())

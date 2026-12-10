@@ -18,7 +18,7 @@ use crate::Frse;
 use crate::FrseArraySlotsExt;
 
 /// FRSE-specific `MinMax` aggregate kernel backed by zero-copy `FrseBlockRef::value_min/max()`
-/// with fallback to `FrseBlock::prune().value_min/max()`.
+/// with fallback to `FrseBlock::value_min/max()`.
 #[derive(Debug)]
 pub(crate) struct FrseMinMaxKernel;
 
@@ -79,10 +79,7 @@ impl DynAggregateKernel for FrseMinMaxKernel {
             )
         } else {
             let block = pruner.into_block()?;
-            let block_pruner = block.prune();
-            let (Some(min_bytes), Some(max_bytes)) =
-                (block_pruner.value_min(), block_pruner.value_max())
-            else {
+            let (Some(min_bytes), Some(max_bytes)) = (block.value_min(), block.value_max()) else {
                 return Ok(Some(Scalar::null(struct_dtype)));
             };
             (

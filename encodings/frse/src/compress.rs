@@ -5,7 +5,6 @@
 
 use frse::CodecConfig;
 use frse::EncodeInput;
-use frse::EncodeOptions;
 use frse::FrseCodec;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -39,54 +38,27 @@ pub fn frse_compress(
         return Ok(ConstantArray::new(Scalar::null(array.dtype().clone()), len).into_array());
     }
 
-    let views = array.views();
-    let buffers: Vec<_> = array
+    let (raw_views, remainder) = array.views_handle().as_host().as_slice().as_chunks::<16>();
+    debug_assert!(
+        remainder.is_empty(),
+        "VarBinView views buffer byte length must be a multiple of 16"
+    );
+    let buffer_slices: Vec<&[u8]> = array
         .data_buffers()
         .as_ref()
         .iter()
-        .map(|b| b.as_host())
+        .map(|b| b.as_host().as_slice())
         .collect();
 
-    let mut slices: Vec<&[u8]> = Vec::with_capacity(len);
-    match mask.bit_buffer() {
-        AllOr::All => {
-            for view in views.iter() {
-                let bytes = if view.is_inlined() {
-                    view.as_inlined().value()
-                } else {
-                    let view_ref = view.as_view();
-                    &buffers[view_ref.buffer_index as usize][view_ref.as_range()]
-                };
-                slices.push(bytes);
-            }
-        }
-        AllOr::None => {
-            // Only reachable when len == 0.
-        }
-        AllOr::Some(bits) => {
-            for (idx, view) in views.iter().enumerate() {
-                if !bits.value(idx) {
-                    slices.push(&[]);
-                } else if view.is_inlined() {
-                    slices.push(view.as_inlined().value());
-                } else {
-                    let view_ref = view.as_view();
-                    slices.push(&buffers[view_ref.buffer_index as usize][view_ref.as_range()]);
-                }
-            }
-        }
-    }
-
     let input = match mask.bit_buffer() {
-        AllOr::All | AllOr::None => EncodeInput::slices(&slices),
-        AllOr::Some(bits) => {
-            EncodeInput::slices(&slices).with_validity_at(bits.inner().as_slice(), bits.offset() as u64)
-        }
+        AllOr::All | AllOr::None => EncodeInput::views(raw_views, &buffer_slices),
+        AllOr::Some(bits) => EncodeInput::views(raw_views, &buffer_slices)
+            .with_validity_at(bits.inner().as_slice(), bits.offset() as u64),
     };
 
     let codec = FrseCodec::with_config(config);
     let block = codec
-        .encode_with(input, EncodeOptions::new())
+        .encode_with(input)
         .map_err(|e| vortex_err!("FRSE encoding failed: {e}"))?;
     let wire_bytes = wire_bytes_to_buffer(&block.to_bytes());
     let data = FrseData::from_block(wire_bytes, block);

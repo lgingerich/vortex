@@ -82,9 +82,7 @@ impl DynAggregateKernel for FrseIsConstantKernel {
                 }
             } else {
                 let block = pruner.into_block()?;
-                let block_pruner = block.prune();
-                let (Some(min_bytes), Some(max_bytes)) =
-                    (block_pruner.value_min(), block_pruner.value_max())
+                let (Some(min_bytes), Some(max_bytes)) = (block.value_min(), block.value_max())
                 else {
                     return Ok(None);
                 };

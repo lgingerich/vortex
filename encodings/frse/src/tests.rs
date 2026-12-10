@@ -1524,3 +1524,70 @@ fn test_whole_dictionary_sparse_filter_and_take_trusted_parity() -> VortexResult
 
     Ok(())
 }
+
+#[test]
+fn test_ilike_ascii_pattern_on_non_ascii_haystack_parity() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // U+212A (Kelvin sign 'K') folds to 'k' and U+017F (long s 'ſ') folds to 's' under Unicode
+    // case-folding. Test both WholeDictionary and Framed modes.
+    let values = vec![
+        "\u{212A}",
+        "prefix-\u{212A}-suffix",
+        "\u{017F}",
+        "prefix-\u{017F}-suffix",
+        "plain-k",
+        "plain-s",
+        "other",
+    ];
+    let raw = VarBinViewArray::from_iter_str(values).into_array();
+    let opts = LikeOptions {
+        negated: false,
+        case_insensitive: true,
+    };
+
+    for whole_dict in [true, false] {
+        let cfg = CodecConfig::default().with_whole_dictionary(whole_dict);
+        let encoded = frse_compress(&raw, cfg, &mut ctx)?;
+        for pat in ["k", "%k%", "s", "%s%"] {
+            let pat_arr = ConstantArray::new(pat, raw.len()).into_array();
+            let actual = Like::try_new(encoded.clone(), pat_arr.clone(), opts)?
+                .into_array()
+                .execute::<BoolArray>(&mut ctx)?;
+            let expected = Like::try_new(raw.clone(), pat_arr, opts)?
+                .into_array()
+                .execute::<BoolArray>(&mut ctx)?;
+            assert_arrays_eq!(actual.into_array(), expected.into_array(), &mut ctx);
+        }
+    }
+
+    // Pure-ASCII Framed blocks must execute ILIKE via Frse's LikeKernel (no fallback to None).
+    let ascii_raw = VarBinViewArray::from_iter_str(
+        (0..128).map(|i| format!("https://Example.COM/Items/{i:04}/Details")),
+    )
+    .into_array();
+    let framed_cfg = CodecConfig::default().with_whole_dictionary(false);
+    let ascii_framed = roundtrip_serde(&frse_compress(&ascii_raw, framed_cfg, &mut ctx)?)?;
+    assert!(ascii_framed.as_::<Frse>().data().block_if_loaded().is_none());
+    let pat_arr = ConstantArray::new("%example.com/items/004%", ascii_raw.len()).into_array();
+    let pushed = <Frse as vortex_functions::like::LikeKernel>::like(
+        ascii_framed.as_::<Frse>(),
+        &pat_arr,
+        opts,
+        &mut ctx,
+    )?
+    .expect("pure-ASCII Framed block must execute ILIKE via Frse LikeKernel");
+    assert!(
+        ascii_framed
+            .as_::<Frse>()
+            .data()
+            .block()?
+            .as_whole_dictionary()
+            .is_none()
+    );
+    let expected = Like::try_new(ascii_raw, pat_arr, opts)?
+        .into_array()
+        .execute::<BoolArray>(&mut ctx)?;
+    assert_arrays_eq!(pushed, expected.into_array(), &mut ctx);
+
+    Ok(())
+}

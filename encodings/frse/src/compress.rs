@@ -56,9 +56,11 @@ pub fn frse_compress(
             .with_validity_at(bits.inner().as_slice(), bits.offset() as u64),
     };
 
-    let codec = FrseCodec::with_config(config);
+    // Vortex persists nullability in `FrseSlots::validity_child`; omit the duplicate `[0] VALIDITY`
+    // section from `wire_bytes` while still passing `input`'s validity so null views are never read.
+    let codec = FrseCodec::with_config(config.with_store_validity(false));
     let buf = codec
-        .encode_with_buf(input)
+        .encode_with(input)
         .map_err(|e| vortex_err!("FRSE encoding failed: {e}"))?;
     let wire_bytes = wire_bytes_to_buffer(&buf.into_inner());
     let data = FrseData::from_buf(wire_bytes)?;

@@ -5,18 +5,13 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::arrays::DictArray;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::scalar_fn::builtin::cast::CastKernel;
 use vortex_array::scalar_fn::builtin::cast::CastReduce;
-use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 
 use crate::Frse;
-use crate::whole_dictionary::build_dictionary_values;
-use crate::whole_dictionary::unpack_slice_codes;
 
 fn can_zero_copy_cast(src: &DType, dst: &DType) -> bool {
     src.eq_ignore_nullability(dst)
@@ -32,38 +27,16 @@ fn rewrap_with_validity(
 
 impl CastReduce for Frse {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-        if can_zero_copy_cast(array.dtype(), dtype) {
-            let validity = array.array().validity()?;
-            let Some(new_validity) =
-                validity.trivially_cast_nullability(dtype.nullability(), array.array().len())?
-            else {
-                return Ok(None);
-            };
-            return Ok(Some(rewrap_with_validity(array, dtype, new_validity)?));
-        }
-
-        if !cast_is_infallible_for_values(array.dtype(), dtype) {
+        if !can_zero_copy_cast(array.dtype(), dtype) {
             return Ok(None);
         }
-
         let validity = array.array().validity()?;
-        if !dtype.is_nullable() && !validity.definitely_no_nulls() {
-            return Ok(None);
-        }
-
-        let Some(wd) = array.data().whole_dictionary_for_len(array.len(), false) else {
+        let Some(new_validity) =
+            validity.trivially_cast_nullability(dtype.nullability(), array.array().len())?
+        else {
             return Ok(None);
         };
-
-        let values = build_dictionary_values(array.data(), wd, array.dtype())?;
-        let casted_values = values.cast(dtype.clone())?;
-        let codes_validity = if dtype.is_nullable() {
-            validity
-        } else {
-            Validity::NonNullable
-        };
-        let codes = unpack_slice_codes(array, wd, codes_validity)?;
-        Ok(Some(DictArray::try_new(codes, casted_values)?.into_array()))
+        Ok(Some(rewrap_with_validity(array, dtype, new_validity)?))
     }
 }
 

@@ -183,23 +183,10 @@ impl FrseData {
         &self.wire_bytes
     }
 
-    /// Fixed per-block wire overhead in bytes (80-byte header/directory, optional CRC32C checksum,
-    /// inline symbol table, and radix alphabet/skeleton metadata) that does not grow with the
-    /// number of rows.
+    /// Fixed per-block wire overhead in bytes (header/directory, optional checksum, symbol table,
+    /// and radix alphabet/skeleton metadata) that does not grow with the number of rows.
     pub fn fixed_overhead_bytes(&self) -> u64 {
-        let bytes = self.wire_bytes().as_slice();
-        if bytes.len() < 80 {
-            return bytes.len() as u64;
-        }
-        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-        let checksum_bytes: u64 = if (flags & (1 << 9)) != 0 { 4 } else { 0 };
-        // Section directory slot [1] (SYMBOL_TABLE) length at bytes 28..32.
-        let symbol_table_len =
-            u64::from(u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]));
-        // Section directory slot [2] (RADIX_META) length at bytes 36..40.
-        let radix_meta_len =
-            u64::from(u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]));
-        (80 + checksum_bytes + symbol_table_len + radix_meta_len).min(bytes.len() as u64)
+        self.page().fixed_overhead_bytes() as u64
     }
 
     /// Total rows in the underlying unsliced FRSE block.

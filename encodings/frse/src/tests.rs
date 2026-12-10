@@ -10,9 +10,9 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::is_constant::is_constant;
-use vortex_array::aggregate_fn::fns::min_max::min_max;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
+use vortex_aggregates::is_constant::is_constant;
+use vortex_aggregates::min_max::min_max;
+use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
@@ -155,6 +155,8 @@ fn test_nullable_and_empty_and_all_null() -> VortexResult<()> {
 
     let nullable = sample_nullable().into_array();
     let encoded = compress_frse(&nullable, &mut ctx)?;
+    assert!(!encoded.data().page().has_nulls());
+    assert!(encoded.data().page().validity_bitmap().is_none());
     assert_arrays_eq!(encoded.into_array(), nullable, &mut ctx);
 
     let empty = VarBinViewArray::from_iter_str(std::iter::empty::<&str>()).into_array();
@@ -390,46 +392,6 @@ fn test_conformance_suites() -> VortexResult<()> {
         test_cast_conformance(&encoded, &mut ctx);
     }
     Ok(())
-}
-
-fn sample_whole_dict_nullable(n: usize) -> VarBinArray {
-    let vals = [
-        Some("https://shop.example.com/google/cart"),
-        None,
-        Some("https://shop.example.com/checkout/pay"),
-        Some("https://docs.example.com/Google/guide"),
-        Some("ftp://files.example.com/archive"),
-    ];
-    VarBinArray::from_iter(
-        (0..n).map(|i| vals[i % vals.len()]),
-        DType::Utf8(Nullability::Nullable),
-    )
-}
-
-fn sample_framed_nullable(n: usize) -> VarBinArray {
-    let values: Vec<Option<String>> = (0..n)
-        .map(|i| {
-            if i % 11 == 0 {
-                None
-            } else if i % 7 == 0 {
-                Some(format!(
-                    "https://search.example.com/google/item/{i:05}/page?q=abc{i}"
-                ))
-            } else if i % 5 == 0 {
-                Some(format!(
-                    "https://shop.example.com/GOOGLE/product/{i:05}/details"
-                ))
-            } else {
-                Some(format!(
-                    "https://cdn.example.com/assets/v2/file_{i:05}.bundle.js"
-                ))
-            }
-        })
-        .collect();
-    VarBinArray::from_iter(
-        values.iter().map(|v| v.as_deref()),
-        DType::Utf8(Nullability::Nullable),
-    )
 }
 
 #[test]
@@ -704,9 +666,7 @@ fn test_zero_copy_pruning_parity() -> VortexResult<()> {
         lower_strict: StrictComparison::NonStrict,
         upper_strict: StrictComparison::NonStrict,
     };
-    let actual = arr
-        .clone()
-        .between(lower.clone(), upper.clone(), opts.clone())?;
+    let actual = arr.between(lower.clone(), upper.clone(), opts.clone())?;
     let expected = raw.clone().between(lower, upper, opts)?;
     assert_arrays_eq!(actual, expected, &mut ctx);
 
@@ -731,7 +691,7 @@ fn test_zero_copy_pruning_parity() -> VortexResult<()> {
         Nullability::NonNullable,
     );
     let list_arr = ConstantArray::new(list_scalar, arr.len()).into_array();
-    let actual_lc = ListContains::try_new(list_arr.clone(), arr.clone())?
+    let actual_lc = ListContains::try_new(list_arr.clone(), arr)?
         .into_array()
         .optimize_ctx(&ctx)?;
     let expected_lc = ListContains::try_new(list_arr, raw.clone())?
@@ -743,7 +703,7 @@ fn test_zero_copy_pruning_parity() -> VortexResult<()> {
     let arr = fresh_frse()?;
     assert!(!arr.as_::<Frse>().data().page().prune().might_contain_like(b"zzz%foo"));
     let pat = ConstantArray::new("zzz%foo", arr.len()).into_array();
-    let actual_like = Like::try_new(arr.clone(), pat.clone(), LikeOptions::default())?.into_array();
+    let actual_like = Like::try_new(arr, pat.clone(), LikeOptions::default())?.into_array();
     let expected_like = Like::try_new(raw, pat, LikeOptions::default())?.into_array();
     assert_arrays_eq!(actual_like, expected_like, &mut ctx);
 
@@ -789,10 +749,11 @@ fn test_whole_dictionary_scalar_fn_pushdown_nullable_and_non_strict() -> VortexR
         let enc_slice = enc_null.slice(range.clone())?.optimize_ctx(&SESSION)?;
         let raw_slice = raw_null.slice(range)?;
 
-        let lowered_null =
-            ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![enc_slice.clone()])?
-                .into_array()
-                .optimize_ctx(&SESSION)?;
+        let lowered_null_expr =
+            ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![enc_slice.clone()])?.into_array();
+        let lowered_null = ctx
+            .try_execute_parent(&lowered_null_expr)?
+            .ok_or_else(|| vortex_err!("expected Lower(WholeDictionary Frse) execute_parent"))?;
         assert!(lowered_null.is::<Dict>());
         let expected_lower_null =
             ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![raw_slice.clone()])?.into_array();
@@ -803,10 +764,9 @@ fn test_whole_dictionary_scalar_fn_pushdown_nullable_and_non_strict() -> VortexR
             FillNull.bind(EmptyOptions),
             vec![enc_slice.clone(), fallback.clone()],
         )?
-        .into_array()
-        .optimize_ctx(&SESSION)?;
+        .into_array();
         assert!(
-            !filled.is::<Dict>(),
+            ctx.try_execute_parent(&filled)?.is_none(),
             "non-strict FillNull must not push down over nullable codes with nulls"
         );
         let expected_filled = ScalarFnArray::try_new(
@@ -816,10 +776,8 @@ fn test_whole_dictionary_scalar_fn_pushdown_nullable_and_non_strict() -> VortexR
         .into_array();
         assert_arrays_eq!(filled, expected_filled, &mut ctx);
 
-        let is_null = ScalarFnArray::try_new(IsNull.bind(EmptyOptions), vec![enc_slice])?
-            .into_array()
-            .optimize_ctx(&SESSION)?;
-        assert!(!is_null.is::<Dict>());
+        let is_null = ScalarFnArray::try_new(IsNull.bind(EmptyOptions), vec![enc_slice])?.into_array();
+        assert!(ctx.try_execute_parent(&is_null)?.is_none());
         let expected_is_null =
             ScalarFnArray::try_new(IsNull.bind(EmptyOptions), vec![raw_slice])?.into_array();
         assert_arrays_eq!(is_null, expected_is_null, &mut ctx);
@@ -853,9 +811,11 @@ fn test_whole_dictionary_scalar_fn_pushdown_and_native_bypass() -> VortexResult<
     let encoded_arr = encoded.into_array();
 
     // 1. Non-native unary ScalarFn (`Lower`) pushes down to DictArray over unique values.
-    let lowered = ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![encoded_arr.clone()])?
-        .into_array()
-        .optimize_ctx(&SESSION)?;
+    let lowered_expr =
+        ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![encoded_arr.clone()])?.into_array();
+    let lowered = ctx
+        .try_execute_parent(&lowered_expr)?
+        .ok_or_else(|| vortex_err!("expected Lower(WholeDictionary Frse) execute_parent"))?;
     assert!(
         lowered.is::<Dict>(),
         "expected Lower(WholeDictionary Frse) to rewrite to Dict, got {}",
@@ -868,12 +828,14 @@ fn test_whole_dictionary_scalar_fn_pushdown_and_native_bypass() -> VortexResult<
 
     // 2. Non-native binary ScalarFn (`Strpos` with constant needle) pushes down to DictArray.
     let needle = ConstantArray::new("example", raw.len()).into_array();
-    let pos = ScalarFnArray::try_new(
+    let pos_expr = ScalarFnArray::try_new(
         Strpos.bind(EmptyOptions),
         vec![encoded_arr.clone(), needle.clone()],
     )?
-    .into_array()
-    .optimize_ctx(&SESSION)?;
+    .into_array();
+    let pos = ctx
+        .try_execute_parent(&pos_expr)?
+        .ok_or_else(|| vortex_err!("expected Strpos(WholeDictionary Frse) execute_parent"))?;
     assert!(pos.is::<Dict>());
     let expected_pos =
         ScalarFnArray::try_new(Strpos.bind(EmptyOptions), vec![raw.clone(), needle])?.into_array();
@@ -892,21 +854,21 @@ fn test_whole_dictionary_scalar_fn_pushdown_and_native_bypass() -> VortexResult<
 
     // 4. Native Frse scalar fns (Like, Compare, ByteLength) MUST NOT be intercepted into Dict.
     let pat = ConstantArray::new("%example%", raw.len()).into_array();
-    let like_opt = Like::try_new(encoded_arr.clone(), pat, LikeOptions::default())?
-        .into_array()
-        .optimize_ctx(&SESSION)?;
-    assert!(!like_opt.is::<Dict>());
+    let like_expr = Like::try_new(encoded_arr.clone(), pat, LikeOptions::default())?.into_array();
+    if let Some(like_res) = ctx.try_execute_parent(&like_expr)? {
+        assert!(!like_res.is::<Dict>());
+    }
 
     let rhs = ConstantArray::new("A", raw.len()).into_array();
-    let cmp_opt = encoded_arr
-        .compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?
-        .optimize_ctx(&SESSION)?;
-    assert!(!cmp_opt.is::<Dict>());
+    let cmp_expr = encoded_arr.compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    if let Some(cmp_res) = ctx.try_execute_parent(&cmp_expr)? {
+        assert!(!cmp_res.is::<Dict>());
+    }
 
-    let bl_opt = ScalarFnArray::try_new(ByteLength.bind(EmptyOptions), vec![encoded_arr])?
-        .into_array()
-        .optimize_ctx(&SESSION)?;
-    assert!(!bl_opt.is::<Dict>());
+    let bl_expr = ScalarFnArray::try_new(ByteLength.bind(EmptyOptions), vec![encoded_arr])?.into_array();
+    if let Some(bl_res) = ctx.try_execute_parent(&bl_expr)? {
+        assert!(!bl_res.is::<Dict>());
+    }
 
     // 5. Framed block (non-WholeDictionary) does not trigger WholeDictionary pushdown.
     let framed_cfg = CodecConfig::default().with_whole_dictionary(false);
@@ -919,10 +881,8 @@ fn test_whole_dictionary_scalar_fn_pushdown_and_native_bypass() -> VortexResult<
             .whole_dictionary()
             .is_none()
     );
-    let framed_lower = ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![framed])?
-        .into_array()
-        .optimize_ctx(&SESSION)?;
-    assert!(!framed_lower.is::<Dict>());
+    let framed_lower = ScalarFnArray::try_new(Lower.bind(EmptyOptions), vec![framed])?.into_array();
+    assert!(ctx.try_execute_parent(&framed_lower)?.is_none());
     assert_arrays_eq!(framed_lower, expected_lower, &mut ctx);
 
     Ok(())

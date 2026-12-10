@@ -146,16 +146,15 @@ pub(crate) struct CachedDictViews {
 
 impl CachedDictViews {
     pub(crate) fn from_whole_dictionary(wire_bytes: &ByteBuffer, wd: WholeDictView<'_>) -> Self {
-        let (dict_bytes, offsets) = if let Some(flat_range) = wd.flat_bytes_range() {
-            let dict_bytes = wire_bytes.slice_with_alignment(flat_range, Alignment::of::<u8>());
-            let mut offsets = Vec::new();
-            let _ = wd.copy_flat_dictionary_offsets(&mut offsets);
-            (dict_bytes, offsets)
+        let mut offsets = Vec::new();
+        let dict_bytes = if let Some(flat_range) = wd.flat_bytes_range()
+            && wd.copy_flat_dictionary_offsets(&mut offsets)
+        {
+            wire_bytes.slice_with_alignment(flat_range, Alignment::of::<u8>())
         } else {
             let mut data = Vec::new();
-            let mut offsets = Vec::new();
             wd.materialize_dict(&mut data, &mut offsets);
-            (ByteBuffer::from(data), offsets)
+            ByteBuffer::from(data)
         };
         let (buffers, views) = build_views_from_offsets(0, MAX_BUFFER_LEN, dict_bytes, &offsets);
         Self {
@@ -466,23 +465,35 @@ pub(crate) fn append_whole_dictionary_to_varbin<O: OffsetBuilderPType>(
     let range = array.data().slice_u32_range()?;
     let mut row_idx = 0usize;
     if wd.flat_bytes_range().is_some() {
-        let ControlFlow::Continue(()) = wd
+        let flow = wd
             .try_for_each_id_chunk(range, |ids| {
                 for &id in ids {
                     if validity.value(row_idx) {
-                        let entry = wd
-                            .flat_dictionary_entry(id)
-                            .expect("dictionary id in bounds for WholeDictView")
-                            .expect("flat dictionary entry");
+                        let entry = match wd.flat_dictionary_entry(id) {
+                            Ok(Some(entry)) => entry,
+                            Ok(None) => {
+                                return ControlFlow::Break(vortex_err!(
+                                    "FRSE WholeDictionary missing flat dictionary entry for id {id}"
+                                ));
+                            }
+                            Err(e) => {
+                                return ControlFlow::Break(vortex_err!(
+                                    "FRSE WholeDictionary flat_dictionary_entry failed: {e}"
+                                ));
+                            }
+                        };
                         builder.append_value(entry);
                     } else {
                         builder.append_null();
                     }
                     row_idx += 1;
                 }
-                ControlFlow::<std::convert::Infallible>::Continue(())
+                ControlFlow::Continue(())
             })
             .map_err(|e| vortex_err!("FRSE WholeDictionary try_for_each_id_chunk failed: {e}"))?;
+        if let ControlFlow::Break(err) = flow {
+            return Err(err);
+        }
         return Ok(());
     }
 

@@ -118,7 +118,7 @@ impl LikeKernel for Frse {
                 );
             }
             let matches = run_page_filter(array, page, "like", |filter, words| {
-                filter.like_ignore_ascii_case(pattern_bytes, words)
+                filter.ignore_ascii_case().like(pattern_bytes, words)
             })?;
             let matches = if options.negated { !matches } else { matches };
             return Ok(Some(BoolArray::new(matches, validity).into_array()));

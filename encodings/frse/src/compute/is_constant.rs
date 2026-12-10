@@ -4,8 +4,8 @@
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-use vortex_array::aggregate_fn::fns::is_constant::make_is_constant_partial_dtype;
+use vortex_aggregates::is_constant::IsConstant;
+use vortex_aggregates::is_constant::make_is_constant_partial_dtype;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::varbin::varbin_scalar;
 use vortex_array::dtype::Nullability;

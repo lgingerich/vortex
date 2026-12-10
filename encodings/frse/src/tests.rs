@@ -1589,5 +1589,90 @@ fn test_ilike_ascii_pattern_on_non_ascii_haystack_parity() -> VortexResult<()> {
         .execute::<BoolArray>(&mut ctx)?;
     assert_arrays_eq!(pushed, expected.into_array(), &mut ctx);
 
+    // Non-ASCII WholeDictionary blocks (both non-ASCII haystack and non-ASCII pattern, nullable
+    // and negated) must push Unicode ILIKE onto the D unique dictionary values directly.
+    let unicode_wd_values: Vec<Option<&str>> = (0..128)
+        .map(|i| match i % 5 {
+            0 => Some("prefix-\u{212A}-caf\u{00E9}"),
+            1 => Some("prefix-\u{017F}-CAF\u{00C9}"),
+            2 => Some("plain-k-value"),
+            3 => None,
+            _ => Some("other-long-dictionary-entry"),
+        })
+        .collect();
+    let unicode_wd_raw = VarBinViewArray::from_iter_nullable_str(unicode_wd_values).into_array();
+    let unicode_wd_enc = frse_compress(&unicode_wd_raw, CodecConfig::default(), &mut ctx)?;
+    assert!(
+        unicode_wd_enc
+            .as_::<Frse>()
+            .data()
+            .block()?
+            .as_whole_dictionary()
+            .is_some()
+    );
+    for negated in [false, true] {
+        let ilike_opts = LikeOptions {
+            negated,
+            case_insensitive: true,
+        };
+        for pat in ["%k%", "%caf\u{00E9}%", "%CAF\u{00C9}%"] {
+            let pat_arr = ConstantArray::new(pat, unicode_wd_raw.len()).into_array();
+            let pushed = <Frse as vortex_functions::like::LikeKernel>::like(
+                unicode_wd_enc.as_::<Frse>(),
+                &pat_arr,
+                ilike_opts,
+                &mut ctx,
+            )?
+            .expect("non-ASCII WholeDictionary block must push ILIKE onto dictionary values");
+            let expected = Like::try_new(unicode_wd_raw.clone(), pat_arr, ilike_opts)?
+                .into_array()
+                .execute::<BoolArray>(&mut ctx)?;
+            assert_arrays_eq!(pushed, expected.into_array(), &mut ctx);
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_whole_dictionary_append_to_builders_with_slices_and_mask() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = whole_dict_nullable_strings(256).into_array();
+    let encoded = compress_frse(&raw, &mut ctx)?.into_array();
+    assert!(
+        encoded
+            .as_::<Frse>()
+            .data()
+            .block()?
+            .as_whole_dictionary()
+            .is_some()
+    );
+
+    // Apply an out-of-band MaskReduce so Vortex validity differs from FRSE's internal validity.
+    let extra_mask = Mask::from(BitBuffer::from_iter((0..256).map(|i| i % 7 != 0)));
+    let masked_enc = encoded.mask(extra_mask.clone().into_array())?.optimize_ctx(&SESSION)?;
+    let masked_raw = raw.mask(extra_mask.into_array())?;
+
+    for range in [0..256, 13..200, 5..12] {
+        let enc_slice = masked_enc.slice(range.clone())?.optimize_ctx(&SESSION)?;
+        let raw_slice = masked_raw.slice(range)?;
+
+        let mut view_builder = VarBinViewBuilder::with_capacity_in(
+            enc_slice.dtype().clone(),
+            enc_slice.len(),
+            BufferAllocatorRef::static_ref().clone(),
+        );
+        enc_slice.append_to_builder(&mut view_builder, &mut ctx)?;
+        assert_arrays_eq!(view_builder.finish(), raw_slice, &mut ctx);
+
+        let mut bin_builder = VarBinBuilder::<i32>::with_capacity_in(
+            enc_slice.dtype().clone(),
+            enc_slice.len(),
+            BufferAllocatorRef::static_ref(),
+        );
+        enc_slice.append_to_builder(&mut bin_builder, &mut ctx)?;
+        assert_arrays_eq!(bin_builder.finish(), raw_slice, &mut ctx);
+    }
+
     Ok(())
 }

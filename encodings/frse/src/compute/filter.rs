@@ -41,10 +41,9 @@ impl FilterKernel for Frse {
             Mask::Values(values) => {
                 let block = array.data().block()?;
                 let true_count = values.true_count();
-                if let Some(dict_len) = block.whole_dictionary_count()
-                    && dict_len > 0
-                    && true_count > dict_len
-                    && let Some(wd) = block.as_whole_dictionary()
+                if let Some(wd) = array
+                    .data()
+                    .whole_dictionary_for_len(block, true_count, false)
                 {
                     let dict_values = build_dictionary_values(array.data(), wd, array.dtype())?;
                     let validity = array.array_validity().filter(mask)?;

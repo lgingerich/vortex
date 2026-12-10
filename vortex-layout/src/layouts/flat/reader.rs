@@ -27,6 +27,8 @@ use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_functions::between::Between;
 use vortex_functions::like::Like;
+use vortex_functions::list_contains::InList;
+use vortex_functions::list_contains::ListContains;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -286,6 +288,8 @@ fn supports_selection_mask_expr(expr: &BoundExpression) -> bool {
             } else if scalar_fn.is::<Compare>()
                 || scalar_fn.is::<Like>()
                 || scalar_fn.is::<Between>()
+                || scalar_fn.is::<ListContains>()
+                || scalar_fn.is::<InList>()
             {
                 children.iter().all(is_root_or_literal)
             } else if scalar_fn.is::<Boolean>() || scalar_fn.is::<Not>() {

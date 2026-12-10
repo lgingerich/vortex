@@ -76,10 +76,9 @@ impl TakeExecute for Frse {
         });
 
         let block = array.data().block()?;
-        if let Some(dict_len) = block.whole_dictionary_count()
-            && dict_len > 0
-            && indices_prim.len() > dict_len
-            && let Some(wd) = block.as_whole_dictionary()
+        if let Some(wd) = array
+            .data()
+            .whole_dictionary_for_len(block, indices_prim.len(), false)
         {
             let dict_values = build_dictionary_values(array.data(), wd, &dtype)?;
             let codes = take_whole_dictionary_codes(

@@ -51,6 +51,8 @@ use vortex_session::registry::CachedId;
 use crate::canonical::canonicalize_frse;
 use crate::canonical::decode_frse_slice;
 use crate::whole_dictionary::CachedDictViews;
+use crate::whole_dictionary::append_whole_dictionary_to_varbin;
+use crate::whole_dictionary::append_whole_dictionary_to_varbinview;
 
 mod plugin;
 
@@ -256,6 +258,27 @@ impl FrseData {
             self.unsliced_n_rows
         );
         Ok(self.block.get_or_init(|| Arc::new(parsed)))
+    }
+
+    /// Borrow `block`'s [`WholeDictionaryExport`] when `block` is a non-empty `WholeDictionary`
+    /// block and `row_count > dict_len` (or `reuse_if_cached && self.dict_views.get().is_some()`).
+    ///
+    /// Checks `block.whole_dictionary_count()` before calling `block.as_whole_dictionary()` so
+    /// deferred `LazyAnchorTable` decompression is skipped whenever the row-count guard rejects
+    /// dictionary sharing.
+    pub(crate) fn whole_dictionary_for_len<'a>(
+        &self,
+        block: &'a FrseBlock,
+        row_count: usize,
+        reuse_if_cached: bool,
+    ) -> Option<WholeDictionaryExport<'a>> {
+        let dict_len = block.whole_dictionary_count()?;
+        if dict_len == 0
+            || (row_count <= dict_len && !(reuse_if_cached && self.dict_views.get().is_some()))
+        {
+            return None;
+        }
+        block.as_whole_dictionary()
     }
 
     /// Borrow a lightweight zero-copy [`FrseBlockRef`] over `wire_bytes`.
@@ -530,6 +553,16 @@ impl VTable for Frse {
             .array()
             .validity()?
             .execute_mask(array.array().len(), ctx)?;
+        let block = array.data().block()?;
+        // Only adopt the shared dictionary buffer on `WholeDictionary` when the slice is larger
+        // than the dictionary (or views are already cached), so tiny slices don't pin large
+        // unreferenced dictionary buffers.
+        if let Some(wd) = array
+            .data()
+            .whole_dictionary_for_len(block, array.len(), true)
+        {
+            return append_whole_dictionary_to_varbinview(array, wd, &validity, builder);
+        }
         let (data, offsets) = decode_frse_slice(array)?;
         let lengths: Vec<u32> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
         builder.append_buffer_with_lengths(ByteBuffer::from(data), &lengths, &validity);
@@ -546,6 +579,10 @@ fn append_to_varbin<O: OffsetBuilderPType>(
         .array()
         .validity()?
         .execute_mask(array.array().len(), ctx)?;
+    let block = array.data().block()?;
+    if let Some(wd) = block.as_whole_dictionary() {
+        return append_whole_dictionary_to_varbin(array, wd, &validity, builder);
+    }
     let (data, offsets) = decode_frse_slice(array)?;
     for (idx, window) in offsets.windows(2).enumerate() {
         if validity.value(idx) {

@@ -43,9 +43,9 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
+use crate::layouts::zoned::ZoneMapSpec;
 use crate::layouts::zoned::present_aggregates;
 use crate::layouts::zoned::reader::ZonedReader;
-use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::lowering::LegacyStats as LegacyStatsPlanEncoding;
 use crate::lowering::slots_from_layout_slots;
 use crate::plan::physical::PlanRef;
@@ -136,8 +136,8 @@ impl VTable for LegacyStats {
         // converts to, as the scan plan does.
         ZonedReader::new_reader(
             layout,
-            &layout.zone_map,
-            layout.zones_projection.clone(),
+            std::slice::from_ref(&layout.zone_map),
+            &layout.zones_projection,
             name,
             segment_source,
             session,

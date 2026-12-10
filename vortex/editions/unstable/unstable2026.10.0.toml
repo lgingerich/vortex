@@ -18,9 +18,12 @@ arrays = [
     "vortex.patched.float",
     "vortex.patched.integer",
 ]
-layouts = []
+layouts = [
+    "vortex.zoned.v2",
+]
 dtypes = [
     "vortex.duration",
+    "vortex.enum",
 ]
 aggregates = []
 
@@ -33,8 +36,11 @@ arrays = [
     "vortex.patched.float",
     "vortex.patched.integer",
 ]
-layouts = []
+layouts = [
+    "vortex.zoned.v2",
+]
 dtypes = [
     "vortex.duration",
+    "vortex.enum",
 ]
 aggregates = []

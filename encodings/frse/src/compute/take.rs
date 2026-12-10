@@ -8,7 +8,6 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::arrays::DictArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::TakeExecute;
@@ -24,8 +23,6 @@ use vortex_mask::Mask;
 
 use crate::Frse;
 use crate::FrseArrayExt;
-use crate::whole_dictionary::build_dictionary_values;
-use crate::whole_dictionary::take_whole_dictionary_codes;
 
 impl TakeExecute for Frse {
     fn take(
@@ -75,21 +72,6 @@ impl TakeExecute for Frse {
             )?
         });
 
-        if let Some(wd) = array
-            .data()
-            .whole_dictionary_for_len(indices_prim.len(), false)
-        {
-            let dict_values = build_dictionary_values(array.data(), wd, &dtype)?;
-            let codes = take_whole_dictionary_codes(
-                wd,
-                &row_ids,
-                valid_positions.as_deref(),
-                indices_prim.len(),
-                validity,
-            )?;
-            return Ok(Some(DictArray::try_new(codes, dict_values)?.into_array()));
-        }
-
         let mut out_bytes = Vec::new();
         let mut offsets = Vec::new();
         array
@@ -121,7 +103,7 @@ impl TakeExecute for Frse {
 fn collect_row_ids<P: ToPrimitive + Copy>(
     indices: &[P],
     mask: &Mask,
-    slice_start: usize,
+    slice_start: u32,
     array_len: usize,
 ) -> VortexResult<(Vec<u32>, Option<Vec<usize>>)> {
     match mask {
@@ -136,9 +118,11 @@ fn collect_row_ids<P: ToPrimitive + Copy>(
                         "FRSE take index {idx} out of bounds for len {array_len}"
                     ));
                 }
-                let row_id = u32::try_from(slice_start + idx)
-                    .map_err(|_| vortex_err!("FRSE row_id overflows u32"))?;
-                row_ids.push(row_id);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "idx < array_len <= u32::MAX and slice_start + idx < slice_stop <= u32::MAX"
+                )]
+                row_ids.push(slice_start + idx as u32);
             }
             Ok((row_ids, None))
         }
@@ -156,9 +140,11 @@ fn collect_row_ids<P: ToPrimitive + Copy>(
                         "FRSE take index {idx} out of bounds for len {array_len}"
                     ));
                 }
-                let row_id = u32::try_from(slice_start + idx)
-                    .map_err(|_| vortex_err!("FRSE row_id overflows u32"))?;
-                row_ids.push(row_id);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "idx < array_len <= u32::MAX and slice_start + idx < slice_stop <= u32::MAX"
+                )]
+                row_ids.push(slice_start + idx as u32);
                 positions.push(pos);
             }
             Ok((row_ids, Some(positions)))

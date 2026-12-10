@@ -33,8 +33,11 @@ impl OperationsVTable<Frse> for Frse {
         }
 
         let page = array.data().page();
-        let row_id = u32::try_from(array.data().slice_start() + index)
-            .map_err(|_| vortex_err!("FRSE row index overflows u32"))?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "index < array.len() <= u32::MAX and slice_start + index < slice_stop <= u32::MAX"
+        )]
+        let row_id = array.data().slice_start() + index as u32;
 
         let (retained, _) = state.split();
         let mut local_buf;

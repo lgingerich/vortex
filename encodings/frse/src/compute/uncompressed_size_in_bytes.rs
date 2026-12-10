@@ -78,7 +78,7 @@ fn uncompressed_size(frse: ArrayView<'_, Frse>, ctx: &mut ExecutionCtx) -> Vorte
 
 fn accumulate_range_bytes(
     page: frse::FrsePage<'_>,
-    slice_start: usize,
+    slice_start: u32,
     range: std::ops::Range<usize>,
     buf: &mut [u32],
     data_bytes: &mut usize,
@@ -88,10 +88,16 @@ fn accumulate_range_bytes(
     let mut pos = range.start;
     while pos < range.end {
         let chunk_len = (range.end - pos).min(chunk_cap);
-        let block_start = u32::try_from(slice_start + pos)
-            .map_err(|_| vortex_err!("FRSE row_id overflows u32"))?;
-        let block_end = u32::try_from(slice_start + pos + chunk_len)
-            .map_err(|_| vortex_err!("FRSE row_id overflows u32"))?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "slice_start + pos + chunk_len <= slice_stop <= u32::MAX"
+        )]
+        let block_start = slice_start + pos as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "slice_start + pos + chunk_len <= slice_stop <= u32::MAX"
+        )]
+        let block_end = slice_start + (pos + chunk_len) as u32;
         rows.byte_lengths_range(block_start..block_end, &mut buf[..chunk_len])
             .map_err(|e| vortex_err!("FRSE byte_lengths_range failed: {e}"))?;
         for &byte_len in &buf[..chunk_len] {

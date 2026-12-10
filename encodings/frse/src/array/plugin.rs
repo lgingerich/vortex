@@ -18,7 +18,6 @@ use vortex_array::vtable::validity_to_child;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use crate::Frse;
@@ -43,9 +42,8 @@ impl ArrayPlugin for Frse {
         );
         let array = array.as_::<Frse>();
         let metadata = FrseMetadata {
-            unsliced_n_rows: array.unsliced_n_rows() as u64,
-            slice_start: array.slice_start() as u64,
-            slice_stop: array.slice_stop() as u64,
+            slice_start: array.slice_start(),
+            slice_stop: array.slice_stop(),
         }
         .encode_to_vec();
         Ok(Some(ArraySerialization::from_array(
@@ -83,19 +81,13 @@ impl ArrayPlugin for Frse {
         };
 
         let metadata = FrseMetadata::decode(metadata)?;
-        let unsliced_n_rows = usize::try_from(metadata.unsliced_n_rows)
-            .map_err(|_| vortex_err!("unsliced_n_rows {} overflows usize", metadata.unsliced_n_rows))?;
-        let slice_start = usize::try_from(metadata.slice_start)
-            .map_err(|_| vortex_err!("slice_start {} overflows usize", metadata.slice_start))?;
-        let slice_stop = usize::try_from(metadata.slice_stop)
-            .map_err(|_| vortex_err!("slice_stop {} overflows usize", metadata.slice_stop))?;
         vortex_ensure_eq!(
-            slice_stop.saturating_sub(slice_start),
+            metadata.slice_stop.saturating_sub(metadata.slice_start) as usize,
             len,
             "Frse metadata slice length does not match deserialized array length"
         );
 
-        let data = FrseData::try_new(buffers[0].clone(), unsliced_n_rows, slice_start, slice_stop)?;
+        let data = FrseData::try_new(buffers[0].clone(), metadata.slice_start, metadata.slice_stop)?;
         let slots = FrseSlots {
             validity_child: validity_to_child(&validity, len),
         }

@@ -27,12 +27,8 @@ impl ByteLengthKernel for Frse {
             ));
         }
 
-        let slice_start = array.data().slice_start();
-        let slice_stop = array.data().slice_stop();
-        let start_u32 = u32::try_from(slice_start)
-            .map_err(|_| vortex_err!("FRSE slice_start overflows u32"))?;
-        let stop_u32 = u32::try_from(slice_stop)
-            .map_err(|_| vortex_err!("FRSE slice_stop overflows u32"))?;
+        let start_u32 = array.data().slice_start();
+        let stop_u32 = array.data().slice_stop();
 
         let page = array.data().page();
         let rows = page.rows();

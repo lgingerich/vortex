@@ -13,8 +13,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::scalar::Scalar;
-use vortex_buffer::Alignment;
-use vortex_buffer::ByteBufferMut;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_mask::AllOr;
@@ -62,14 +61,8 @@ pub fn frse_compress(
     let buf = codec
         .encode_with(input)
         .map_err(|e| vortex_err!("FRSE encoding failed: {e}"))?;
-    let wire_bytes = wire_bytes_to_buffer(&buf.into_inner());
+    let wire_bytes = BufferHandle::new_host(ByteBuffer::from(buf.into_inner()));
     let data = FrseData::from_buf(wire_bytes)?;
     let encoded = Frse::try_new(array.dtype().clone(), data, validity)?;
     Ok(encoded.into_array())
-}
-
-fn wire_bytes_to_buffer(wire: &[u8]) -> BufferHandle {
-    let mut aligned = ByteBufferMut::with_capacity_aligned(wire.len(), Alignment::new(8));
-    aligned.extend_from_slice(wire);
-    BufferHandle::new_host(aligned.freeze())
 }

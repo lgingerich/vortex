@@ -7,7 +7,6 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::arrays::DictArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::filter::FilterKernel;
 use vortex_array::arrays::varbinview::build_views::MAX_BUFFER_LEN;
@@ -19,8 +18,6 @@ use vortex_mask::Mask;
 
 use crate::Frse;
 use crate::FrseArrayExt;
-use crate::whole_dictionary::build_dictionary_values;
-use crate::whole_dictionary::filter_whole_dictionary_codes;
 
 impl FilterKernel for Frse {
     fn filter(
@@ -39,14 +36,6 @@ impl FilterKernel for Frse {
                 ))
             }
             Mask::Values(values) => {
-                let true_count = values.true_count();
-                if let Some(wd) = array.data().whole_dictionary_for_len(true_count, false) {
-                    let dict_values = build_dictionary_values(array.data(), wd, array.dtype())?;
-                    let validity = array.array_validity().filter(mask)?;
-                    let codes = filter_whole_dictionary_codes(array, wd, values, validity)?;
-                    return Ok(Some(DictArray::try_new(codes, dict_values)?.into_array()));
-                }
-
                 let mut out_bytes = Vec::new();
                 let mut offsets = Vec::new();
                 let words: Vec<u64> = values.bit_buffer().chunks().iter_padded().collect();
@@ -55,7 +44,7 @@ impl FilterKernel for Frse {
                     .page()
                     .decode()
                     .mask_range(
-                        array.data().slice_u32_range()?,
+                        array.data().slice_u32_range(),
                         &words,
                         &mut out_bytes,
                         &mut offsets,

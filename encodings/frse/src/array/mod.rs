@@ -7,12 +7,9 @@ use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::ops::Range;
-use std::sync::Arc;
-use std::sync::OnceLock;
 
 use frse::FrseBuf;
 use frse::FrsePage;
-use frse::WholeDictView;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayHash;
@@ -49,9 +46,6 @@ use vortex_session::registry::CachedId;
 
 use crate::canonical::canonicalize_frse;
 use crate::canonical::decode_frse_slice;
-use crate::whole_dictionary::CachedDictViews;
-use crate::whole_dictionary::append_whole_dictionary_to_varbin;
-use crate::whole_dictionary::append_whole_dictionary_to_varbinview;
 
 mod plugin;
 
@@ -61,15 +55,12 @@ pub type FrseArray = Array<Frse>;
 /// Wire-format metadata persisted alongside the serialized FRSE block buffer.
 #[derive(Clone, prost::Message)]
 pub struct FrseMetadata {
-    /// Number of rows in the underlying unsliced FRSE block.
-    #[prost(uint64, tag = "1")]
-    pub(crate) unsliced_n_rows: u64,
     /// Inclusive logical slice start into the underlying FRSE block.
-    #[prost(uint64, tag = "2")]
-    pub(crate) slice_start: u64,
+    #[prost(uint32, tag = "1")]
+    pub(crate) slice_start: u32,
     /// Exclusive logical slice stop into the underlying FRSE block.
-    #[prost(uint64, tag = "3")]
-    pub(crate) slice_stop: u64,
+    #[prost(uint32, tag = "2")]
+    pub(crate) slice_stop: u32,
 }
 
 #[array_slots(Frse)]
@@ -91,36 +82,26 @@ pub struct FrseData {
     /// Pre-validated zero-copy [`FrseBuf`] sharing the host [`ByteBuffer`] of `wire_bytes`.
     page: FrseBuf<ByteBuffer>,
     /// Total rows in the underlying FRSE block.
-    unsliced_n_rows: usize,
+    unsliced_n_rows: u32,
     /// Logical slice start (inclusive).
-    slice_start: usize,
+    slice_start: u32,
     /// Logical slice stop (exclusive).
-    slice_stop: usize,
-    /// Lazily built dictionary buffers and [`BinaryView`](vortex_array::arrays::varbinview::build_views::BinaryView)s
-    /// for `WholeDictionary` blocks, shared across slices and casts.
-    dict_views: Arc<OnceLock<CachedDictViews>>,
+    slice_stop: u32,
 }
 
 impl FrseData {
     /// Create [`FrseData`] from a serialized wire buffer and slice bounds.
     pub fn try_new(
         wire_bytes: BufferHandle,
-        unsliced_n_rows: usize,
-        slice_start: usize,
-        slice_stop: usize,
+        slice_start: u32,
+        slice_stop: u32,
     ) -> VortexResult<Self> {
+        let page = FrseBuf::open_trusted(wire_bytes.as_host().clone())
+            .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
+        let unsliced_n_rows = page.as_page().row_count();
         vortex_ensure!(
             slice_start <= slice_stop && slice_stop <= unsliced_n_rows,
             "Invalid FRSE slice bounds {slice_start}..{slice_stop} for block with {unsliced_n_rows} rows"
-        );
-        let page = FrseBuf::open_trusted(wire_bytes.as_host().clone())
-            .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
-        vortex_ensure_eq!(
-            page.as_page().row_count() as usize,
-            unsliced_n_rows,
-            "FRSE wire block row count ({}) does not match metadata ({})",
-            page.as_page().row_count(),
-            unsliced_n_rows
         );
         Ok(Self {
             wire_bytes,
@@ -128,7 +109,6 @@ impl FrseData {
             unsliced_n_rows,
             slice_start,
             slice_stop,
-            dict_views: Arc::new(OnceLock::new()),
         })
     }
 
@@ -136,33 +116,39 @@ impl FrseData {
     pub fn from_buf(wire_bytes: BufferHandle) -> VortexResult<Self> {
         let page = FrseBuf::open_trusted(wire_bytes.as_host().clone())
             .map_err(|e| vortex_err!("Invalid FRSE block: {e}"))?;
-        let unsliced_n_rows = page.as_page().row_count() as usize;
+        let unsliced_n_rows = page.as_page().row_count();
         Ok(Self {
             wire_bytes,
             page,
             unsliced_n_rows,
             slice_start: 0,
             slice_stop: unsliced_n_rows,
-            dict_views: Arc::new(OnceLock::new()),
         })
     }
 
-    /// Return a logically sliced view sharing the wire buffer and memoized dictionary view cache.
+    /// Return a logically sliced view sharing the wire buffer.
     pub fn with_slice(&self, range: Range<usize>) -> VortexResult<Self> {
-        let len = self.slice_stop - self.slice_start;
+        let len = (self.slice_stop - self.slice_start) as usize;
         vortex_ensure!(
             range.start <= range.end && range.end <= len,
             "FRSE slice {}..{} out of bounds for len {len}",
             range.start,
             range.end
         );
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "range.start <= range.end <= len <= u32::MAX"
+        )]
+        let (start, end) = (
+            self.slice_start + range.start as u32,
+            self.slice_start + range.end as u32,
+        );
         Ok(Self {
             wire_bytes: self.wire_bytes.clone(),
             page: self.page.clone(),
             unsliced_n_rows: self.unsliced_n_rows,
-            slice_start: self.slice_start + range.start,
-            slice_stop: self.slice_start + range.end,
-            dict_views: Arc::clone(&self.dict_views),
+            slice_start: start,
+            slice_stop: end,
         })
     }
 
@@ -190,66 +176,34 @@ impl FrseData {
     }
 
     /// Total rows in the underlying unsliced FRSE block.
-    pub fn unsliced_n_rows(&self) -> usize {
+    pub fn unsliced_n_rows(&self) -> u32 {
         self.unsliced_n_rows
     }
 
     /// Logical slice start (inclusive).
-    pub fn slice_start(&self) -> usize {
+    pub fn slice_start(&self) -> u32 {
         self.slice_start
     }
 
     /// Logical slice stop (exclusive).
-    pub fn slice_stop(&self) -> usize {
+    pub fn slice_stop(&self) -> u32 {
         self.slice_stop
     }
 
     /// Logical row range in the underlying FRSE block.
     pub fn slice_range(&self) -> Range<usize> {
-        self.slice_start..self.slice_stop
+        self.slice_start as usize..self.slice_stop as usize
     }
 
     /// Logical row range in the underlying FRSE block as `Range<u32>`.
-    pub(crate) fn slice_u32_range(&self) -> VortexResult<Range<u32>> {
-        let start = u32::try_from(self.slice_start)
-            .map_err(|_| vortex_err!("FRSE slice_start overflows u32"))?;
-        let stop = u32::try_from(self.slice_stop)
-            .map_err(|_| vortex_err!("FRSE slice_stop overflows u32"))?;
-        Ok(start..stop)
+    #[inline]
+    pub(crate) fn slice_u32_range(&self) -> Range<u32> {
+        self.slice_start..self.slice_stop
     }
 
     /// Whether this array covers the full underlying FRSE block.
     pub fn is_unsliced(&self) -> bool {
         self.slice_start == 0 && self.slice_stop == self.unsliced_n_rows
-    }
-
-    /// Borrow the memoized dictionary buffers and views for a `WholeDictionary` block,
-    /// building them once on first access via zero-copy slicing of `wire_bytes`.
-    pub(crate) fn dict_views(&self, wd: WholeDictView<'_>) -> VortexResult<&CachedDictViews> {
-        vortex_ensure!(
-            wd.dictionary_count() > 0,
-            "WholeDictView must have at least one entry"
-        );
-        Ok(self
-            .dict_views
-            .get_or_init(|| CachedDictViews::from_whole_dictionary(self.wire_bytes(), wd)))
-    }
-
-    /// Borrow this page's [`WholeDictView`] when it is a non-empty `WholeDictionary` page and
-    /// `row_count > dict_len` (or `reuse_if_cached && self.dict_views.get().is_some()`).
-    pub(crate) fn whole_dictionary_for_len(
-        &self,
-        row_count: usize,
-        reuse_if_cached: bool,
-    ) -> Option<WholeDictView<'_>> {
-        let wd = self.page().whole_dictionary()?;
-        let dict_len = wd.dictionary_count() as usize;
-        if dict_len == 0
-            || (row_count <= dict_len && !(reuse_if_cached && self.dict_views.get().is_some()))
-        {
-            return None;
-        }
-        Some(wd)
     }
 }
 
@@ -305,7 +259,7 @@ pub struct Frse;
 impl Frse {
     /// Build an [`FrseArray`] from validated [`FrseData`] and [`Validity`].
     pub fn try_new(dtype: DType, data: FrseData, validity: Validity) -> VortexResult<FrseArray> {
-        let len = data.slice_stop - data.slice_start;
+        let len = (data.slice_stop - data.slice_start) as usize;
         validate_parts(&dtype, &data, len)?;
         let slots = FrseSlots {
             validity_child: validity_to_child(&validity, len),
@@ -328,7 +282,7 @@ fn validate_parts(dtype: &DType, data: &FrseData, len: usize) -> VortexResult<()
         data.unsliced_n_rows
     );
     vortex_ensure_eq!(
-        data.slice_stop - data.slice_start,
+        (data.slice_stop - data.slice_start) as usize,
         len,
         "FRSE slice length does not match array len"
     );
@@ -379,12 +333,7 @@ impl VTable for Frse {
         buffers: &[BufferHandle],
     ) -> VortexResult<ArrayParts<Self>> {
         vortex_ensure_eq!(buffers.len(), 1);
-        let data = FrseData::try_new(
-            buffers[0].clone(),
-            array.unsliced_n_rows(),
-            array.slice_start(),
-            array.slice_stop(),
-        )?;
+        let data = FrseData::try_new(buffers[0].clone(), array.slice_start(), array.slice_stop())?;
         Ok(ArrayParts::new(
             self.clone(),
             array.dtype().clone(),
@@ -422,12 +371,6 @@ impl VTable for Frse {
             .array()
             .validity()?
             .execute_mask(array.array().len(), ctx)?;
-        // Only adopt the shared dictionary buffer on `WholeDictionary` when the slice is larger
-        // than the dictionary (or views are already cached), so tiny slices don't pin large
-        // unreferenced dictionary buffers.
-        if let Some(wd) = array.data().whole_dictionary_for_len(array.len(), true) {
-            return append_whole_dictionary_to_varbinview(array, wd, &validity, builder);
-        }
         let (data, offsets) = decode_frse_slice(array)?;
         let lengths: Vec<u32> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
         builder.append_buffer_with_lengths(ByteBuffer::from(data), &lengths, &validity);
@@ -444,9 +387,6 @@ fn append_to_varbin<O: OffsetBuilderPType>(
         .array()
         .validity()?
         .execute_mask(array.array().len(), ctx)?;
-    if let Some(wd) = array.data().page().whole_dictionary() {
-        return append_whole_dictionary_to_varbin(array, wd, &validity, builder);
-    }
     let (data, offsets) = decode_frse_slice(array)?;
     for (idx, window) in offsets.windows(2).enumerate() {
         if validity.value(idx) {

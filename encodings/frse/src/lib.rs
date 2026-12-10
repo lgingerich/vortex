@@ -18,7 +18,6 @@ mod ops;
 mod rules;
 #[cfg(test)]
 mod tests;
-mod whole_dictionary;
 
 pub use array::*;
 pub use compress::*;

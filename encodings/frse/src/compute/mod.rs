@@ -54,7 +54,7 @@ pub(crate) fn run_page_filter(
     run: impl FnOnce(&PageFilter<'_>, &mut Vec<u64>) -> Result<(), FrseError>,
 ) -> VortexResult<BitBuffer> {
     let mut words = Vec::new();
-    let filter = page.filter().with_row_range(array.data().slice_u32_range()?);
+    let filter = page.filter().with_row_range(array.data().slice_u32_range());
     run(&filter, &mut words).map_err(|e| vortex_err!("FRSE {op_name} filter failed: {e}"))?;
     Ok(bitmap_to_bit_buffer(array, words))
 }

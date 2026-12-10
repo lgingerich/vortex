@@ -18,7 +18,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
 use crate::Frse;
-use crate::whole_dictionary::canonicalize_whole_dictionary;
 
 /// Decode the logical slice of `array` into flat `(data, offsets)` buffers.
 pub(crate) fn decode_frse_slice(array: ArrayView<'_, Frse>) -> VortexResult<(Vec<u8>, Vec<u32>)> {
@@ -34,7 +33,7 @@ pub(crate) fn decode_frse_slice(array: ArrayView<'_, Frse>) -> VortexResult<(Vec
         page.decode().all(&mut out_bytes, &mut offsets);
     } else {
         page.decode()
-            .range(data.slice_u32_range()?, &mut out_bytes, &mut offsets)
+            .range(data.slice_u32_range(), &mut out_bytes, &mut offsets)
             .map_err(|e| vortex_err!("FRSE range decode failed: {e}"))?;
     }
     Ok((out_bytes, offsets))
@@ -56,10 +55,6 @@ pub(super) fn canonicalize_frse(
             )
             .into_array()
         });
-    }
-
-    if let Some(wd) = array.data().whole_dictionary_for_len(array.len(), true) {
-        return canonicalize_whole_dictionary(array, wd, validity);
     }
 
     let (out_bytes, offsets) = decode_frse_slice(array)?;

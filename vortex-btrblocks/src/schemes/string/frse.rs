@@ -82,15 +82,10 @@ impl Scheme for FrseScheme {
     fn encode(
         &self,
         data: &ArrayAndStats,
-        compress_ctx: &CompressorContext,
+        _compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let sample_scale = compress_ctx.sample_scale();
-        let config = if sample_scale > 1 {
-            self.config().with_sample_scale(sample_scale)
-        } else {
-            self.config()
-        };
+        let config = self.config();
         Encoded::of_leaf(data.array().clone(), move |input, exec_ctx| {
             frse_compress(&input, config, exec_ctx)
         })

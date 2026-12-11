@@ -82,10 +82,15 @@ impl Scheme for FrseScheme {
     fn encode(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: &CompressorContext,
+        compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let config = self.config();
+        let sample_scale = compress_ctx.sample_scale();
+        let config = if sample_scale > 1 {
+            self.config().with_sample_scale(sample_scale)
+        } else {
+            self.config()
+        };
         Encoded::of_leaf(data.array().clone(), move |input, exec_ctx| {
             frse_compress(&input, config, exec_ctx)
         })
@@ -172,6 +177,103 @@ mod tests {
                 .is_none()
         );
         assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_frse_scheme_sampling_passes_sample_scale() -> VortexResult<()> {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use vortex_array::ArrayId;
+        use vortex_array::ArrayRef;
+        use vortex_array::Canonical;
+        use vortex_array::ExecutionCtx;
+        use vortex_compressor::scheme::CompressionEstimate;
+
+        use crate::ArrayAndStats;
+        use crate::CompressorContext;
+        use crate::Encoded;
+        use crate::Scheme;
+
+        static ENCODE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SAMPLE_SCALE_SEEN: AtomicUsize = AtomicUsize::new(0);
+        static FINAL_SCALE_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Debug)]
+        struct ObservingFrseScheme;
+
+        impl Scheme for ObservingFrseScheme {
+            fn scheme_name(&self) -> &'static str {
+                FrseScheme::DEFAULT.scheme_name()
+            }
+
+            fn matches(&self, canonical: &Canonical) -> bool {
+                FrseScheme::DEFAULT.matches(canonical)
+            }
+
+            fn produced_encodings(&self) -> Vec<ArrayId> {
+                FrseScheme::DEFAULT.produced_encodings()
+            }
+
+            fn fixed_nbytes(&self, compressed: &ArrayRef) -> u64 {
+                FrseScheme::DEFAULT.fixed_nbytes(compressed)
+            }
+
+            fn expected_compression_ratio(
+                &self,
+                data: &ArrayAndStats,
+                compress_ctx: CompressorContext,
+                exec_ctx: &mut ExecutionCtx,
+            ) -> CompressionEstimate {
+                FrseScheme::DEFAULT.expected_compression_ratio(data, compress_ctx, exec_ctx)
+            }
+
+            fn encode(
+                &self,
+                data: &ArrayAndStats,
+                compress_ctx: &CompressorContext,
+                exec_ctx: &mut ExecutionCtx,
+            ) -> VortexResult<Encoded> {
+                let call_idx = ENCODE_CALLS.fetch_add(1, Ordering::Relaxed);
+                if call_idx == 0 {
+                    SAMPLE_SCALE_SEEN.store(compress_ctx.sample_scale(), Ordering::Relaxed);
+                } else {
+                    FINAL_SCALE_SEEN.store(compress_ctx.sample_scale(), Ordering::Relaxed);
+                }
+                FrseScheme::DEFAULT.encode(data, compress_ctx, exec_ctx)
+            }
+        }
+
+        let session = VortexSession::empty();
+        vortex_frse::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        let rows = 16_384u64;
+        let urls: Vec<String> = (0..rows)
+            .map(|i| {
+                format!(
+                    "https://api.example.com/v2/tenants/{:03}/events/{:08x}",
+                    i % 128,
+                    i.wrapping_mul(0x9E37_79B9) & 0xffff_ffff
+                )
+            })
+            .collect();
+        let input = VarBinViewArray::from_iter_str(urls).into_array();
+
+        ENCODE_CALLS.store(0, Ordering::Relaxed);
+        SAMPLE_SCALE_SEEN.store(0, Ordering::Relaxed);
+        FINAL_SCALE_SEEN.store(0, Ordering::Relaxed);
+        let compressor = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&ObservingFrseScheme)
+            .build();
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert!(compressed.is::<Frse>());
+        assert_arrays_eq!(compressed, input, &mut ctx);
+
+        assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(SAMPLE_SCALE_SEEN.load(Ordering::Relaxed), 16);
+        assert_eq!(FINAL_SCALE_SEEN.load(Ordering::Relaxed), 1);
         Ok(())
     }
 }

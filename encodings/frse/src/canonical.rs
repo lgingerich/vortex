@@ -23,7 +23,7 @@ use crate::Frse;
 /// Convert a `Vec<u128>` of little-endian German-string views into a [`Buffer<BinaryView>`]
 /// without copying on little-endian targets.
 #[inline]
-fn u128_vec_to_views(views: Vec<u128>) -> Buffer<BinaryView> {
+pub(crate) fn u128_vec_to_views(views: Vec<u128>) -> Buffer<BinaryView> {
     #[cfg(target_endian = "little")]
     {
         // SAFETY: `BinaryView` is `#[repr(C, align(16))]` with the same 16-byte size and
@@ -59,7 +59,7 @@ pub(crate) fn decode_frse_slice(array: ArrayView<'_, Frse>) -> VortexResult<(Vec
 }
 
 /// Build `u128` German-string dictionary views and track whether any entry is outlined (> 12B).
-fn build_dict_views(
+pub(crate) fn build_dict_views(
     dict_data: &[u8],
     count: usize,
     ranges: impl Iterator<Item = (u32, u32)>,

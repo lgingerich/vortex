@@ -27,6 +27,9 @@ pub struct CompressorContext {
     /// Whether we're compressing only to measure a ratio, with the output discarded.
     is_trial: bool,
 
+    /// Approximate ratio of full-array rows to sampled rows (`1` when not subsampling).
+    sample_scale: usize,
+
     /// Remaining cascade depth allowed.
     allowed_cascading: usize,
 
@@ -51,6 +54,7 @@ impl CompressorContext {
         Self {
             is_sample: false,
             is_trial: false,
+            sample_scale: 1,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
@@ -74,6 +78,15 @@ impl CompressorContext {
     /// the output that is kept, such as trying a candidate that itself runs nested trials.
     pub fn is_trial(&self) -> bool {
         self.is_trial
+    }
+
+    /// Approximate ratio of full-array rows to sampled rows (`1` when not subsampling).
+    ///
+    /// Schemes that amortize fixed training or header overhead over the full column size can use
+    /// this factor during sampled estimation so their internal codec decisions match full-column
+    /// encoding.
+    pub fn sample_scale(&self) -> usize {
+        self.sample_scale
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -117,9 +130,16 @@ impl CompressorContext {
     }
 
     /// Returns a context marked as compressing a subsample, which is also a trial.
-    pub fn with_sampling(mut self) -> Self {
+    pub fn with_sampling(self) -> Self {
+        self.with_sampling_scale(1)
+    }
+
+    /// Returns a context marked as compressing a subsample with the given full-to-sample row
+    /// scale factor, which is also a trial.
+    pub(crate) fn with_sampling_scale(mut self, scale: usize) -> Self {
         self.is_sample = true;
         self.is_trial = true;
+        self.sample_scale = scale.max(1);
         self
     }
 
@@ -134,6 +154,7 @@ impl CompressorContext {
         Self {
             is_sample: self.is_sample,
             is_trial: self.is_trial,
+            sample_scale: self.sample_scale,
             ..Self::new()
         }
     }

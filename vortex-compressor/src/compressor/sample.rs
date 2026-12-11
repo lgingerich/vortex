@@ -389,7 +389,8 @@ pub(super) fn estimate_with_sampling(
     let trial_ctx = if whole_input {
         compress_ctx.clone()
     } else {
-        compress_ctx.with_sampling()
+        let scale = (data.array().len() / sample.data.array().len().max(1)).max(1);
+        compress_ctx.with_sampling_scale(scale)
     };
 
     let compressed =
@@ -577,6 +578,7 @@ mod tests {
     fn small_array_reuses_full_input_sample_without_reencoding() -> VortexResult<()> {
         static ENCODE_CALLS: AtomicUsize = AtomicUsize::new(0);
         static SAW_SAMPLE_CTX: AtomicBool = AtomicBool::new(false);
+        static MAX_SAMPLE_SCALE: AtomicUsize = AtomicUsize::new(0);
 
         #[derive(Debug)]
         struct CountingSampleScheme;
@@ -613,6 +615,7 @@ mod tests {
                 if compress_ctx.is_sample() {
                     SAW_SAMPLE_CTX.store(true, Ordering::Relaxed);
                 }
+                MAX_SAMPLE_SCALE.fetch_max(compress_ctx.sample_scale(), Ordering::Relaxed);
                 Ok(Encoded::leaf(
                     ConstantArray::new(0u32, data.array().len()).into_array(),
                 ))
@@ -626,20 +629,24 @@ mod tests {
         // mode and reused when selected.
         ENCODE_CALLS.store(0, Ordering::Relaxed);
         SAW_SAMPLE_CTX.store(false, Ordering::Relaxed);
+        MAX_SAMPLE_SCALE.store(0, Ordering::Relaxed);
         let small = PrimitiveArray::from_iter(0..512u32).into_array();
         let compressed = compressor.compress(&small, &mut ctx)?;
         assert!(compressed.is::<Constant>(), "{}", compressed.encoding_id());
         assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 1);
         assert!(!SAW_SAMPLE_CTX.load(Ordering::Relaxed));
+        assert_eq!(MAX_SAMPLE_SCALE.load(Ordering::Relaxed), 1);
 
         // Larger arrays subsample first (`is_sample = true`) and then encode the full input once.
         ENCODE_CALLS.store(0, Ordering::Relaxed);
         SAW_SAMPLE_CTX.store(false, Ordering::Relaxed);
+        MAX_SAMPLE_SCALE.store(0, Ordering::Relaxed);
         let large = PrimitiveArray::from_iter(0..4_096u32).into_array();
         let compressed = compressor.compress(&large, &mut ctx)?;
         assert!(compressed.is::<Constant>(), "{}", compressed.encoding_id());
         assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 2);
         assert!(SAW_SAMPLE_CTX.load(Ordering::Relaxed));
+        assert_eq!(MAX_SAMPLE_SCALE.load(Ordering::Relaxed), 4);
 
         Ok(())
     }

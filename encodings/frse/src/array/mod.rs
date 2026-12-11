@@ -372,8 +372,7 @@ impl VTable for Frse {
             .validity()?
             .execute_mask(array.array().len(), ctx)?;
         let (data, offsets) = decode_frse_slice(array)?;
-        let lengths: Vec<u32> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
-        builder.append_buffer_with_lengths(ByteBuffer::from(data), &lengths, &validity);
+        builder.append_buffer_with_offsets(ByteBuffer::from(data), &offsets, &validity);
         Ok(())
     }
 }

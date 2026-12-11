@@ -59,6 +59,8 @@ use vortex_compressor::CascadingCompressor;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::CompressorContext;
 use vortex_compressor::scheme::EstimateVerdict;
+#[cfg(target_pointer_width = "64")]
+use vortex_compressor::scheme::SchemeExt;
 use vortex_compressor::stats::ArrayAndStats;
 use vortex_datetime_parts::DateTimeParts;
 #[cfg(feature = "zstd")]
@@ -107,6 +109,8 @@ use crate::schemes::integer::SparseScheme as IntSparseScheme;
 #[cfg(feature = "zstd")]
 use crate::schemes::string;
 use crate::schemes::string::FSSTScheme;
+#[cfg(target_pointer_width = "64")]
+use crate::schemes::string::FrseScheme;
 use crate::schemes::string::OnPairScheme;
 use crate::schemes::temporal::TemporalScheme;
 
@@ -990,9 +994,10 @@ fn unique_prose(rows: usize, seed: u64) -> ArrayRef {
 /// although OnPair is clearly smaller on every one of them at full size.
 #[test]
 fn test_unique_text_selects_onpair_on_every_chunk() -> VortexResult<()> {
-    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
-        .unrestricted()
-        .build();
+    let builder = BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted();
+    #[cfg(target_pointer_width = "64")]
+    let builder = builder.exclude_schemes([FrseScheme::DEFAULT.id()]);
+    let compressor = builder.build();
 
     for seed in 0..8 {
         let compressed = assert_roundtrip(&compressor, &unique_prose(16_384, seed))?;

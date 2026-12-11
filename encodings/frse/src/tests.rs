@@ -1101,3 +1101,156 @@ fn test_canonicalize_framed_views_inline_outlined_nulls_and_sliced() -> VortexRe
     assert_arrays_eq!(sliced_canonical.into_array(), sliced_raw, &mut ctx);
     Ok(())
 }
+
+#[test]
+fn test_byte_length_large_whole_dict_and_framed() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let byte_len = |arr: &ArrayRef| -> VortexResult<ArrayRef> {
+        Ok(ScalarFnArray::try_new(ByteLength.bind(EmptyOptions), vec![arr.clone()])?.into_array())
+    };
+
+    // > 2048 rows to exercise full-range byte_lengths_range across many 64-row groups.
+    let rows: Vec<Option<String>> = (0..2500)
+        .map(|i| match i % 7 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some(format!("short-{}", i % 11)),
+            _ => Some(format!(
+                "https://cdn.example.com/assets/v{}/bundle-{:04}.js",
+                i % 5,
+                i % 40
+            )),
+        })
+        .collect();
+    let raw = VarBinArray::from_iter(
+        rows.iter().map(|s| s.as_deref()),
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+
+    for cfg in [
+        CodecConfig::default(),
+        CodecConfig::default().with_whole_dictionary(false),
+    ] {
+        let encoded = frse_compress(&raw, cfg, &mut ctx)?;
+        assert!(encoded.is::<Frse>());
+        assert_arrays_eq!(byte_len(&encoded)?, byte_len(&raw)?, &mut ctx);
+
+        let sliced_enc = encoded.slice(137..2391)?;
+        let sliced_raw = raw.slice(137..2391)?;
+        assert_arrays_eq!(byte_len(&sliced_enc)?, byte_len(&sliced_raw)?, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_filter_sparse_and_dense_whole_dict_and_framed() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // 1. Low-cardinality WholeDictionary (inline + outlined + nulls)
+    let wd_rows: Vec<Option<String>> = (0..600)
+        .map(|i| match i % 10 {
+            0 => None,
+            1 => Some(format!("s-{}", i % 3)),
+            _ => Some(format!(
+                "https://shop.example.com/category/{}/item",
+                i % 12
+            )),
+        })
+        .collect();
+    let wd_raw = VarBinArray::from_iter(
+        wd_rows.iter().map(|s| s.as_deref()),
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+    let wd_enc = frse_compress(&wd_raw, CodecConfig::default(), &mut ctx)?
+        .try_downcast::<Frse>()
+        .map_err(|a| vortex_err!("expected Frse, got {}", a.encoding_id()))?;
+    assert!(wd_enc.data().page().whole_dictionary().is_some());
+
+    // 2. High-cardinality compact WholeDictionary (many unique long shared-prefix strings)
+    let compact_wd_rows: Vec<Option<String>> = (0..1024)
+        .map(|i| {
+            if i % 19 == 0 {
+                None
+            } else {
+                Some(format!(
+                    "https://search.example.com/v2/analytics/event/region-{:02}/session-{:03}",
+                    i % 8,
+                    i % 120
+                ))
+            }
+        })
+        .collect();
+    let compact_wd_raw = VarBinArray::from_iter(
+        compact_wd_rows.iter().map(|s| s.as_deref()),
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+    let compact_wd_enc = frse_compress(&compact_wd_raw, CodecConfig::default(), &mut ctx)?
+        .try_downcast::<Frse>()
+        .map_err(|a| vortex_err!("expected Frse, got {}", a.encoding_id()))?;
+    assert!(compact_wd_enc.data().page().whole_dictionary().is_some());
+
+    // 3. Framed page (whole_dictionary disabled)
+    let framed_raw = compact_wd_raw.clone();
+    let framed_enc = frse_compress(
+        &framed_raw,
+        CodecConfig::default().with_whole_dictionary(false),
+        &mut ctx,
+    )?
+    .try_downcast::<Frse>()
+    .map_err(|a| vortex_err!("expected Frse, got {}", a.encoding_id()))?;
+    assert!(framed_enc.data().page().whole_dictionary().is_none());
+
+    let cases: [(&ArrayRef, ArrayRef); 3] = [
+        (&wd_raw, wd_enc.into_array()),
+        (&compact_wd_raw, compact_wd_enc.into_array()),
+        (&framed_raw, framed_enc.into_array()),
+    ];
+
+    for (raw, enc) in cases {
+        for slice_range in [0..raw.len(), 29..raw.len() - 37] {
+            let raw_s = raw.slice(slice_range.clone())?;
+            let enc_s = enc.slice(slice_range)?.optimize_ctx(&ctx)?;
+            assert!(enc_s.is::<Frse>());
+            let n = enc_s.len();
+
+            // Very sparse (< dict_count, ~1%), moderate sparse (~20%), dense (75%)
+            let masks = [
+                vortex_mask::Mask::from_iter((0..n).map(|i| i % 97 == 0)),
+                vortex_mask::Mask::from_iter((0..n).map(|i| i % 5 == 0)),
+                vortex_mask::Mask::from_iter((0..n).map(|i| i % 4 != 0)),
+            ];
+
+            for mask in masks {
+                // Uncached bit_buffer path
+                let actual = enc_s
+                    .filter(mask.clone())?
+                    .execute::<VarBinViewArray>(&mut ctx)?;
+                validate_vbv(&actual, &mut ctx)?;
+                let expected = raw_s.filter(mask.clone())?;
+                assert_arrays_eq!(actual.into_array(), expected, &mut ctx);
+
+                // Pre-cached indices path (mirrors FilterStructRule's prepare_mask_for_reuse)
+                let mask_with_indices = mask.clone();
+                let _ = mask_with_indices.indices();
+                let actual_idx = enc_s
+                    .filter(mask_with_indices)?
+                    .execute::<VarBinViewArray>(&mut ctx)?;
+                validate_vbv(&actual_idx, &mut ctx)?;
+                assert_arrays_eq!(actual_idx.into_array(), raw_s.filter(mask.clone())?, &mut ctx);
+
+                // Pre-cached slices path
+                let mask_with_slices = mask.clone();
+                let _ = mask_with_slices.slices();
+                let actual_slc = enc_s
+                    .filter(mask_with_slices)?
+                    .execute::<VarBinViewArray>(&mut ctx)?;
+                validate_vbv(&actual_slc, &mut ctx)?;
+                assert_arrays_eq!(actual_slc.into_array(), raw_s.filter(mask)?, &mut ctx);
+            }
+        }
+    }
+    Ok(())
+}

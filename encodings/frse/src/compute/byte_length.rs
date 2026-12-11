@@ -33,21 +33,14 @@ impl ByteLengthKernel for Frse {
         let page = array.data().page();
         let rows = page.rows();
 
+        let mut raw_lengths = vec![0u32; len];
+        rows.byte_lengths_range(start_u32..stop_u32, &mut raw_lengths)
+            .map_err(|e| {
+                vortex_err!("FRSE byte_lengths_range failed for {start_u32}..{stop_u32}: {e}")
+            })?;
+
         let mut lengths = BufferMut::<u64>::with_capacity(len);
-        const CHUNK: u32 = 1024;
-        let mut chunk_buf = [0u32; CHUNK as usize];
-        let mut cursor = start_u32;
-        while cursor < stop_u32 {
-            let chunk_len = (stop_u32 - cursor).min(CHUNK);
-            let chunk_end = cursor + chunk_len;
-            let chunk_slice = &mut chunk_buf[..chunk_len as usize];
-            rows.byte_lengths_range(cursor..chunk_end, chunk_slice)
-                .map_err(|e| {
-                    vortex_err!("FRSE byte_lengths_range failed for {cursor}..{chunk_end}: {e}")
-                })?;
-            lengths.extend(chunk_slice.iter().map(|&n| u64::from(n)));
-            cursor = chunk_end;
-        }
+        lengths.extend_trusted(raw_lengths.into_iter().map(u64::from));
 
         Ok(Some(
             PrimitiveArray::new(lengths.freeze(), array.array_validity()).into_array(),

@@ -1254,3 +1254,182 @@ fn test_filter_sparse_and_dense_whole_dict_and_framed() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn test_take_referenced_dedup_whole_dict_and_framed() -> VortexResult<()> {
+    use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // 2,048 rows so both unsliced and sliced (len > 1024) exercise `take_referenced`.
+    // Include nulls, short inline strings, and long outlined strings.
+    let wd_rows: Vec<Option<String>> = (0..2048)
+        .map(|i| match i % 13 {
+            0 => None,
+            1 => Some(format!("s-{}", i % 7)),
+            _ => Some(format!(
+                "https://cdn.example.com/assets/bucket-{:02}/item-{:03}-payload",
+                i % 6,
+                i % 64
+            )),
+        })
+        .collect();
+    let wd_raw = VarBinArray::from_iter(
+        wd_rows.iter().map(|s| s.as_deref()),
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+    let wd_enc = frse_compress(&wd_raw, CodecConfig::default(), &mut ctx)?
+        .try_downcast::<Frse>()
+        .map_err(|a| vortex_err!("expected Frse, got {}", a.encoding_id()))?;
+    assert!(wd_enc.data().page().whole_dictionary().is_some());
+
+    // Unique-ish long strings forced into Framed mode.
+    let framed_rows: Vec<Option<String>> = (0..2048)
+        .map(|i| match i % 11 {
+            0 => None,
+            1 => Some(format!("tiny-{i:04}")),
+            _ => Some(format!(
+                "https://api.example.org/v3/records/{i:06}/details?region=us-west-2&part={}",
+                i % 19
+            )),
+        })
+        .collect();
+    let framed_raw = VarBinArray::from_iter(
+        framed_rows.iter().map(|s| s.as_deref()),
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+    let framed_enc = frse_compress(
+        &framed_raw,
+        CodecConfig::default().with_whole_dictionary(false),
+        &mut ctx,
+    )?
+    .try_downcast::<Frse>()
+    .map_err(|a| vortex_err!("expected Frse, got {}", a.encoding_id()))?;
+    assert!(framed_enc.data().page().whole_dictionary().is_none());
+
+    let pages: [(&ArrayRef, ArrayRef, bool); 2] = [
+        (&wd_raw, wd_enc.into_array(), true),
+        (&framed_raw, framed_enc.into_array(), false),
+    ];
+
+    for (raw, enc, _is_wd) in pages {
+        // Test unsliced (len 2048 >= 1024), large slice (len 1763 >= 1024), and small slice (len 300 < 1024).
+        for slice_range in [0..raw.len(), 137..1900, 50..350] {
+            let raw_s = raw.slice(slice_range.clone())?;
+            let enc_s = enc.slice(slice_range)?.optimize_ctx(&ctx)?;
+            assert!(enc_s.is::<Frse>());
+            let n = u32::try_from(enc_s.len())?;
+
+            // 1. Sparse unique indices (< n / 4)
+            let sparse_count = (n / 10).max(1);
+            let sparse_idx =
+                PrimitiveArray::from_iter((0..sparse_count).map(|i| (i * 9) % n)).into_array();
+
+            // 2. Heavy duplicates concentrated in a prefix (exercises ReferencedRows::Prefix)
+            let prefix_len = 1_500u32;
+            let prefix_span = 32u32.min(n);
+            let prefix_idx =
+                PrimitiveArray::from_iter((0..prefix_len).map(|i| (i * 7) % prefix_span))
+                    .into_array();
+
+            // 3. Heavy duplicates on scattered rows (exercises ReferencedRows::Scattered)
+            let scattered_span = 24u32.min(n);
+            let stride = (n / scattered_span).max(1);
+            let scattered_idx = PrimitiveArray::from_iter(
+                (0..1_500u32).map(|i| ((i * 5) % scattered_span) * stride % n),
+            )
+            .into_array();
+
+            // 4. Dense permutation covering every row
+            let dense_idx = PrimitiveArray::from_iter((0..n).map(|i| (i * 31) % n)).into_array();
+
+            // 5. Dense with many duplicates per row (len > 2 * n)
+            let many_dup_idx =
+                PrimitiveArray::from_iter((0..(n * 3)).map(|i| (i * 13) % n)).into_array();
+
+            // 6. Nullable indices with out-of-bounds payloads (u32::MAX) at null positions
+            let nullable_scattered = {
+                let len = 1_500u32;
+                let valid: Vec<bool> = (0..len).map(|i| i % 3 != 0).collect();
+                let selected: Vec<u32> = (0..len)
+                    .map(|i| ((i * 7) % scattered_span) * stride % n)
+                    .collect();
+                let values: Buffer<u32> = selected
+                    .iter()
+                    .zip(&valid)
+                    .map(|(&row, &v)| if v { row } else { u32::MAX })
+                    .collect();
+                PrimitiveArray::new(values, Validity::from_iter(valid)).into_array()
+            };
+
+            // 7. Sparse nullable indices with out-of-bounds payloads at null positions
+            let nullable_sparse = {
+                let len = (n / 12).max(2);
+                let valid: Vec<bool> = (0..len).map(|i| i % 2 == 0).collect();
+                let values: Buffer<u32> = (0..len)
+                    .zip(&valid)
+                    .map(|(i, &v)| if v { (i * 7) % n } else { u32::MAX })
+                    .collect();
+                PrimitiveArray::new(values, Validity::from_iter(valid)).into_array()
+            };
+
+            // 8. All-null indices (both sparse and dense)
+            let all_null_sparse = PrimitiveArray::new(
+                Buffer::from_iter(vec![u32::MAX; 8]),
+                Validity::AllInvalid,
+            )
+            .into_array();
+            let all_null_dense = PrimitiveArray::new(
+                Buffer::from_iter(vec![u32::MAX; n as usize]),
+                Validity::AllInvalid,
+            )
+            .into_array();
+
+            for indices in [
+                sparse_idx,
+                prefix_idx,
+                scattered_idx.clone(),
+                dense_idx,
+                many_dup_idx,
+                nullable_scattered,
+                nullable_sparse,
+                all_null_sparse,
+                all_null_dense,
+            ] {
+                let actual = DictArray::try_new(indices.clone(), enc_s.clone())?
+                    .into_array()
+                    .execute::<VarBinViewArray>(&mut ctx)?;
+                validate_vbv(&actual, &mut ctx)?;
+
+                // Build safe in-bounds expected indices for canonical `raw_s.take`.
+                let expected = raw_s.take(indices)?;
+                assert_arrays_eq!(actual.into_array(), expected, &mut ctx);
+            }
+
+            // For large slices (len >= 1024), verify scattered heavy duplicates deduplicated
+            // string bytes rather than expanding 1,500 copies.
+            if n >= 1024 {
+                let scattered_actual = DictArray::try_new(scattered_idx, enc_s)?
+                    .into_array()
+                    .execute::<VarBinViewArray>(&mut ctx)?;
+                let total_buf_bytes: usize = scattered_actual
+                    .data_buffers()
+                    .iter()
+                    .map(|b| b.len())
+                    .sum();
+                // 24 distinct rows of ~70 bytes is ~1.7 KB; 1,500 un-deduped copies would be > 90 KB.
+                assert!(
+                    total_buf_bytes < 16 * 1024,
+                    "expected deduplicated buffer for scattered heavy duplicates, got {total_buf_bytes} bytes"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}

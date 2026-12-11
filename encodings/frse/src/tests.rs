@@ -870,3 +870,234 @@ fn test_ilike_ascii_pattern_on_non_ascii_haystack_parity() -> VortexResult<()> {
 
     Ok(())
 }
+
+fn validate_vbv(vbv: &VarBinViewArray, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    use std::sync::Arc;
+
+    use vortex_array::arrays::varbinview::BinaryView;
+    use vortex_array::arrays::varbinview::VarBinViewData;
+    use vortex_buffer::Buffer;
+    use vortex_buffer::ByteBuffer;
+
+    let buffers: Arc<[ByteBuffer]> = vbv
+        .data_buffers()
+        .iter()
+        .map(|b| b.as_host().clone())
+        .collect::<Vec<_>>()
+        .into();
+    let views = Buffer::<BinaryView>::from_byte_buffer(vbv.views_handle().as_host().clone());
+    VarBinViewData::validate(&views, &buffers, vbv.dtype(), &vbv.validity()?, ctx)
+}
+
+#[test]
+fn test_canonicalize_whole_dict_flat_zero_copy_and_sliced() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let palette: [Option<&str>; 6] = [
+        Some("short"),
+        Some("exact12bytes"),
+        Some("this-is-a-long-outlined-dictionary-entry-alpha"),
+        None,
+        Some(""),
+        Some("another-long-outlined-dictionary-entry-beta-1234"),
+    ];
+    let values: Vec<Option<&str>> = (0..256).map(|i| palette[i % palette.len()]).collect();
+    let raw = VarBinArray::from_iter(values, DType::Utf8(Nullability::Nullable)).into_array();
+
+    let cfg = CodecConfig::default().with_whole_dictionary(true);
+    let encoded = frse_compress(&raw, cfg, &mut ctx)?
+        .try_downcast::<Frse>()
+        .map_err(|a| vortex_err!("expected Frse, got {}", a.encoding_id()))?;
+    let wd = encoded
+        .data()
+        .page()
+        .whole_dictionary()
+        .expect("expected WholeDictionary page");
+    let flat_range = wd
+        .flat_bytes_range()
+        .expect("expected Flat WholeDictionary for small palette");
+    let expected_ptr = unsafe { encoded.data().wire_bytes().as_ptr().add(flat_range.start) };
+
+    // Unsliced canonicalization must zero-copy slice wire_bytes into buffer 0.
+    let canonical = encoded
+        .clone()
+        .into_array()
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    assert_eq!(canonical.data_buffers().len(), 1);
+    assert_eq!(
+        canonical.data_buffers()[0].as_host().as_ptr(),
+        expected_ptr,
+        "Flat WholeDictionary canonicalization must zero-copy slice wire_bytes"
+    );
+    assert_eq!(canonical.data_buffers()[0].len(), flat_range.len());
+    validate_vbv(&canonical, &mut ctx)?;
+    assert_arrays_eq!(canonical.into_array(), raw, &mut ctx);
+
+    // Sliced canonicalization must also zero-copy slice wire_bytes.
+    let sliced_raw = raw.slice(7..193)?;
+    let sliced_enc = encoded.into_array().slice(7..193)?.optimize_ctx(&ctx)?;
+    assert!(sliced_enc.is::<Frse>());
+    let sliced_canonical = sliced_enc.execute::<VarBinViewArray>(&mut ctx)?;
+    assert_eq!(sliced_canonical.data_buffers().len(), 1);
+    assert_eq!(
+        sliced_canonical.data_buffers()[0].as_host().as_ptr(),
+        expected_ptr
+    );
+    validate_vbv(&sliced_canonical, &mut ctx)?;
+    assert_arrays_eq!(sliced_canonical.into_array(), sliced_raw, &mut ctx);
+
+    // All-inlined (<= 12B) Flat WholeDictionary must emit zero data buffers.
+    let short_palette: [Option<&str>; 5] = [Some("US"), Some("DE"), None, Some(""), Some("123456789012")];
+    let short_values: Vec<Option<&str>> = (0..128)
+        .map(|i| short_palette[i % short_palette.len()])
+        .collect();
+    let short_raw =
+        VarBinArray::from_iter(short_values, DType::Utf8(Nullability::Nullable)).into_array();
+    let short_enc = frse_compress(&short_raw, cfg, &mut ctx)?
+        .try_downcast::<Frse>()
+        .map_err(|a| vortex_err!("expected Frse, got {}", a.encoding_id()))?;
+    assert!(
+        short_enc
+            .data()
+            .page()
+            .whole_dictionary()
+            .and_then(|wd| wd.flat_bytes_range())
+            .is_some()
+    );
+    let short_canonical = short_enc
+        .into_array()
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    assert!(
+        short_canonical.data_buffers().is_empty(),
+        "all <= 12B Flat WholeDictionary should not attach a data buffer"
+    );
+    validate_vbv(&short_canonical, &mut ctx)?;
+    assert_arrays_eq!(short_canonical.into_array(), short_raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_canonicalize_whole_dict_compact_and_sliced() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dict: Vec<String> = (0..80)
+        .map(|i| format!("https://news.example.org/2026/04/05/article-{i:03}?ref=home&page={}", i % 7))
+        .collect();
+    let mut values: Vec<Option<&str>> = Vec::with_capacity(512);
+    for i in 0..512 {
+        if i % 17 == 0 {
+            values.push(None);
+        } else if i % 11 == 0 {
+            values.push(Some("tiny"));
+        } else {
+            values.push(Some(dict[i % dict.len()].as_str()));
+        }
+    }
+    let total_expanded_bytes: usize = values.iter().filter_map(|v| v.map(str::len)).sum();
+    let raw = VarBinArray::from_iter(values, DType::Utf8(Nullability::Nullable)).into_array();
+
+    let cfg = CodecConfig::default().with_whole_dictionary(true);
+    let encoded = frse_compress(&raw, cfg, &mut ctx)?
+        .try_downcast::<Frse>()
+        .map_err(|a| vortex_err!("expected Frse, got {}", a.encoding_id()))?;
+    let wd = encoded
+        .data()
+        .page()
+        .whole_dictionary()
+        .expect("expected WholeDictionary page");
+    assert!(
+        wd.flat_bytes_range().is_none(),
+        "expected compact WholeDictionary encoding for shared-prefix URL dictionary"
+    );
+
+    let canonical = encoded
+        .clone()
+        .into_array()
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    assert_eq!(canonical.data_buffers().len(), 1);
+    assert!(
+        canonical.data_buffers()[0].len() < total_expanded_bytes / 2,
+        "compact WholeDictionary should materialize dictionary once instead of expanding N times"
+    );
+    validate_vbv(&canonical, &mut ctx)?;
+    assert_arrays_eq!(canonical.into_array(), raw, &mut ctx);
+
+    let sliced_raw = raw.slice(13..300)?;
+    let sliced_enc = encoded.into_array().slice(13..300)?.optimize_ctx(&ctx)?;
+    assert!(sliced_enc.is::<Frse>());
+    let sliced_canonical = sliced_enc.execute::<VarBinViewArray>(&mut ctx)?;
+    validate_vbv(&sliced_canonical, &mut ctx)?;
+    assert_arrays_eq!(sliced_canonical.into_array(), sliced_raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_canonicalize_framed_views_inline_outlined_nulls_and_sliced() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let cfg = CodecConfig::default().with_whole_dictionary(false);
+
+    // 1. All <= 12B strings + nulls in a Framed page.
+    let short_owned: Vec<Option<String>> = (0..300)
+        .map(|i| {
+            if i % 9 == 0 {
+                None
+            } else if i % 7 == 0 {
+                Some(String::new())
+            } else {
+                Some(format!("k-{i:04}-12345"))
+            }
+        })
+        .collect();
+    let short_raw = VarBinArray::from_iter(
+        short_owned.iter().map(|v| v.as_deref()),
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+    let short_enc = frse_compress(&short_raw, cfg, &mut ctx)?
+        .try_downcast::<Frse>()
+        .map_err(|a| vortex_err!("expected Frse, got {}", a.encoding_id()))?;
+    assert!(short_enc.data().page().whole_dictionary().is_none());
+    let short_canonical = short_enc
+        .into_array()
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    validate_vbv(&short_canonical, &mut ctx)?;
+    assert_arrays_eq!(short_canonical.into_array(), short_raw, &mut ctx);
+
+    // 2. Mixed <= 12B + > 12B + nulls in a Framed page (> 256 rows).
+    let mixed_owned: Vec<Option<String>> = (0..300)
+        .map(|i| match i % 5 {
+            0 => None,
+            1 => Some(format!("short-{i:03}")),
+            2 => Some("exact12bytes".to_string()),
+            3 => Some(format!("item-{i:04}-payload-end")),
+            _ => Some(format!("13bytes-{i:05}")),
+        })
+        .collect();
+    let mixed_raw = VarBinArray::from_iter(
+        mixed_owned.iter().map(|v| v.as_deref()),
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+    let mixed_enc = frse_compress(&mixed_raw, cfg, &mut ctx)?
+        .try_downcast::<Frse>()
+        .map_err(|a| vortex_err!("expected Frse, got {}", a.encoding_id()))?;
+    assert!(mixed_enc.data().page().whole_dictionary().is_none());
+
+    let mixed_canonical = mixed_enc
+        .clone()
+        .into_array()
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    validate_vbv(&mixed_canonical, &mut ctx)?;
+    assert_arrays_eq!(mixed_canonical.into_array(), mixed_raw, &mut ctx);
+
+    // 3. Sliced Framed page.
+    let slice_range = 19..283;
+    let sliced_raw = mixed_raw.slice(slice_range.clone())?;
+    let sliced_enc = mixed_enc
+        .into_array()
+        .slice(slice_range)?
+        .optimize_ctx(&ctx)?;
+    assert!(sliced_enc.is::<Frse>());
+    let sliced_canonical = sliced_enc.execute::<VarBinViewArray>(&mut ctx)?;
+    validate_vbv(&sliced_canonical, &mut ctx)?;
+    assert_arrays_eq!(sliced_canonical.into_array(), sliced_raw, &mut ctx);
+    Ok(())
+}

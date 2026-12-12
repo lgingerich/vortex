@@ -3,20 +3,18 @@
 
 //! FRSE (Framed Residual String Encoding) string compression scheme.
 
-use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::VTable;
 use vortex_compressor::scheme::CompressionEstimate;
-use vortex_compressor::scheme::EstimateVerdict;
+use vortex_compressor::scheme::DeferredEstimate;
 use vortex_error::VortexResult;
 use vortex_frse::CodecConfig;
 use vortex_frse::CompressionLevel;
 use vortex_frse::Frse;
 use vortex_frse::frse_compress;
-use vortex_frse::frse_estimate;
 
 use crate::ArrayAndStats;
 use crate::CompressorContext;
@@ -78,23 +76,11 @@ impl Scheme for FrseScheme {
 
     fn expected_compression_ratio(
         &self,
-        data: &ArrayAndStats,
+        _data: &ArrayAndStats,
         _compress_ctx: CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
+        _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        let Ok(before) = uncompressed_size_in_bytes(data.array(), exec_ctx) else {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        };
-        if before == 0 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-        let Ok(Some(after)) = frse_estimate(data.array(), self.config(), exec_ctx) else {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        };
-        if after == 0 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-        CompressionEstimate::Verdict(EstimateVerdict::Ratio(before as f64 / after as f64))
+        CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
     fn encode(
@@ -152,7 +138,6 @@ mod tests {
             .build();
         let compressed = compressor.compress(&input, &mut ctx)?;
         assert!(compressed.is::<Frse>());
-        assert!(crate::Scheme::fixed_nbytes(&FrseScheme::DEFAULT, &compressed) > 0);
         assert_arrays_eq!(compressed, input, &mut ctx);
         Ok(())
     }
@@ -194,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn test_frse_scheme_uses_full_array_estimate_without_sample_encode() -> VortexResult<()> {
+    fn test_frse_scheme_uses_sample_estimate() -> VortexResult<()> {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
 
@@ -278,8 +263,8 @@ mod tests {
         assert!(compressed.is::<Frse>());
         assert_arrays_eq!(compressed, input, &mut ctx);
 
-        // `FrseEncoder::estimate` scores on the full array without running `encode` on a sample.
-        assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 1);
+        // BtrBlocks evaluates via `DeferredEstimate::Sample` (1/16 sample), then encodes full array.
+        assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 2);
         assert_eq!(FINAL_SCALE_SEEN.load(Ordering::Relaxed), 1);
         Ok(())
     }

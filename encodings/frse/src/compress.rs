@@ -18,9 +18,36 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_mask::AllOr;
+use vortex_mask::Mask;
 
 use crate::Frse;
 use crate::FrseData;
+
+/// Build a zero-copy FRSE [`EncodeInput::views`] borrowing `array`'s views, backing data buffers,
+/// and optional `mask` validity bitmap, passing it to `f`.
+fn with_varbinview_input<T>(
+    array: &VarBinViewArray,
+    mask: &Mask,
+    f: impl FnOnce(EncodeInput<'_>) -> VortexResult<T>,
+) -> VortexResult<T> {
+    let (raw_views, remainder) = array.views_handle().as_host().as_slice().as_chunks::<16>();
+    debug_assert!(
+        remainder.is_empty(),
+        "VarBinView views buffer byte length must be a multiple of 16"
+    );
+    let buffer_slices: Vec<&[u8]> = array
+        .data_buffers()
+        .as_ref()
+        .iter()
+        .map(|b| b.as_host().as_slice())
+        .collect();
+    let input = match mask.bit_buffer() {
+        AllOr::All | AllOr::None => EncodeInput::views(raw_views, &buffer_slices),
+        AllOr::Some(bits) => EncodeInput::views(raw_views, &buffer_slices)
+            .with_validity_at(bits.inner().as_slice(), bits.offset() as u64),
+    };
+    f(input)
+}
 
 /// Estimate the compressed byte size of `array` under FRSE by running `Inspect + Plan` and
 /// block-wide out-of-sample symbol estimation directly on the full array without emitting
@@ -44,28 +71,12 @@ pub fn frse_estimate(
         return Ok(None);
     }
 
-    let (raw_views, remainder) = array.views_handle().as_host().as_slice().as_chunks::<16>();
-    debug_assert!(
-        remainder.is_empty(),
-        "VarBinView views buffer byte length must be a multiple of 16"
-    );
-    let buffer_slices: Vec<&[u8]> = array
-        .data_buffers()
-        .as_ref()
-        .iter()
-        .map(|b| b.as_host().as_slice())
-        .collect();
-
-    let input = match mask.bit_buffer() {
-        AllOr::All | AllOr::None => EncodeInput::views(raw_views, &buffer_slices),
-        AllOr::Some(bits) => EncodeInput::views(raw_views, &buffer_slices)
-            .with_validity_at(bits.inner().as_slice(), bits.offset() as u64),
-    };
-
     let mut encoder = FrseEncoder::with_config(config.with_store_validity(false));
-    let est = encoder
-        .estimate(input)
-        .map_err(|e| vortex_err!("FRSE estimation failed: {e}"))?;
+    let est = with_varbinview_input(&array, &mask, |input| {
+        encoder
+            .estimate(input)
+            .map_err(|e| vortex_err!("FRSE estimation failed: {e}"))
+    })?;
     let validity_nbytes = match &validity {
         Validity::Array(a) => a.nbytes(),
         _ => 0,
@@ -89,30 +100,14 @@ pub fn frse_compress(
         return Ok(ConstantArray::new(Scalar::null(array.dtype().clone()), len).into_array());
     }
 
-    let (raw_views, remainder) = array.views_handle().as_host().as_slice().as_chunks::<16>();
-    debug_assert!(
-        remainder.is_empty(),
-        "VarBinView views buffer byte length must be a multiple of 16"
-    );
-    let buffer_slices: Vec<&[u8]> = array
-        .data_buffers()
-        .as_ref()
-        .iter()
-        .map(|b| b.as_host().as_slice())
-        .collect();
-
-    let input = match mask.bit_buffer() {
-        AllOr::All | AllOr::None => EncodeInput::views(raw_views, &buffer_slices),
-        AllOr::Some(bits) => EncodeInput::views(raw_views, &buffer_slices)
-            .with_validity_at(bits.inner().as_slice(), bits.offset() as u64),
-    };
-
     // Vortex persists nullability in `FrseSlots::validity_child`; omit the duplicate `[0] VALIDITY`
     // section from `wire_bytes` while still passing `input`'s validity so null views are never read.
     let mut encoder = FrseEncoder::with_config(config.with_store_validity(false));
-    let buf = encoder
-        .encode(input)
-        .map_err(|e| vortex_err!("FRSE encoding failed: {e}"))?;
+    let buf = with_varbinview_input(&array, &mask, |input| {
+        encoder
+            .encode(input)
+            .map_err(|e| vortex_err!("FRSE encoding failed: {e}"))
+    })?;
     let wire_bytes = BufferHandle::new_host(ByteBuffer::from(buf.into_inner()));
     let data = FrseData::from_buf(wire_bytes)?;
     let encoded = Frse::try_new(array.dtype().clone(), data, validity)?;

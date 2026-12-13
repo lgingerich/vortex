@@ -3,6 +3,7 @@
 
 //! FRSE (Framed Residual String Encoding) string compression scheme.
 
+use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -10,16 +11,22 @@ use vortex_array::ExecutionCtx;
 use vortex_array::VTable;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
+use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_frse::CodecConfig;
 use vortex_frse::CompressionLevel;
 use vortex_frse::Frse;
 use vortex_frse::frse_compress;
+use vortex_frse::frse_estimate;
 
 use crate::ArrayAndStats;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+
+/// Row-count cutoff matching `vortex_compressor`'s whole-input sample window (`64 * 16 = 1024`),
+/// below which [`DeferredEstimate::Sample`] compresses the entire array once and reuses the output.
+const WHOLE_INPUT_SAMPLE_ROWS_MAX: usize = 1024;
 
 /// Adaptive, queryable FRSE string and binary compression scheme.
 ///
@@ -76,11 +83,36 @@ impl Scheme for FrseScheme {
 
     fn expected_compression_ratio(
         &self,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        CompressionEstimate::Deferred(DeferredEstimate::Sample)
+        // Small arrays (<= 1024 rows) and nested sample trials run `DeferredEstimate::Sample` so
+        // BtrBlocks compresses the array once and reuses the exact output if FRSE wins.
+        if compress_ctx.is_sample() || data.array().len() <= WHOLE_INPUT_SAMPLE_ROWS_MAX {
+            return CompressionEstimate::Deferred(DeferredEstimate::Sample);
+        }
+        // Larger chunks estimate directly against the full array via `FrseEncoder::estimate`
+        // (block-wide strided sampling + out-of-sample validation), so `U12` dictionary budgets
+        // scale to the true chunk byte volume without sample memorization bias.
+        let config = self.config();
+        CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
+            move |_compressor, data, _best_so_far, _compress_ctx, exec_ctx| {
+                let Ok(before) = uncompressed_size_in_bytes(data.array(), exec_ctx) else {
+                    return Ok(EstimateVerdict::Skip);
+                };
+                if before == 0 {
+                    return Ok(EstimateVerdict::Skip);
+                }
+                let Some(after) = frse_estimate(data.array(), config, exec_ctx)? else {
+                    return Ok(EstimateVerdict::Skip);
+                };
+                if after == 0 {
+                    return Ok(EstimateVerdict::Skip);
+                }
+                Ok(EstimateVerdict::Ratio(before as f64 / after as f64))
+            },
+        )))
     }
 
     fn encode(
@@ -179,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn test_frse_scheme_uses_sample_estimate() -> VortexResult<()> {
+    fn test_frse_scheme_uses_callback_estimate_for_large_and_reuses_small() -> VortexResult<()> {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
 
@@ -242,30 +274,98 @@ mod tests {
         vortex_frse::initialize(&session);
         let mut ctx = session.create_execution_ctx();
 
-        let rows = 16_384u64;
-        let urls: Vec<String> = (0..rows)
-            .map(|i| {
-                format!(
-                    "https://api.example.com/v2/tenants/{:03}/events/{:08x}",
-                    i % 128,
-                    i.wrapping_mul(0x9E37_79B9) & 0xffff_ffff
-                )
-            })
-            .collect();
-        let input = VarBinViewArray::from_iter_str(urls).into_array();
+        let make_urls = |rows: u64| {
+            let urls: Vec<String> = (0..rows)
+                .map(|i| {
+                    format!(
+                        "https://api.example.com/v2/tenants/{:03}/events/{:08x}",
+                        i % 128,
+                        i.wrapping_mul(0x9E37_79B9) & 0xffff_ffff
+                    )
+                })
+                .collect();
+            VarBinViewArray::from_iter_str(urls).into_array()
+        };
 
-        ENCODE_CALLS.store(0, Ordering::Relaxed);
-        FINAL_SCALE_SEEN.store(0, Ordering::Relaxed);
         let compressor = BtrBlocksCompressorBuilder::empty()
             .with_new_scheme(&ObservingFrseScheme)
             .build();
-        let compressed = compressor.compress(&input, &mut ctx)?;
-        assert!(compressed.is::<Frse>());
-        assert_arrays_eq!(compressed, input, &mut ctx);
 
-        // BtrBlocks evaluates via `DeferredEstimate::Sample` (1/16 sample), then encodes full array.
-        assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 2);
+        // Large array (> 1024 rows): estimates via DeferredEstimate::Callback (`frse_estimate`),
+        // then calls `encode` exactly once on the full array.
+        let large_input = make_urls(16_384);
+        ENCODE_CALLS.store(0, Ordering::Relaxed);
+        FINAL_SCALE_SEEN.store(0, Ordering::Relaxed);
+        let compressed = compressor.compress(&large_input, &mut ctx)?;
+        assert!(compressed.is::<Frse>());
+        assert_arrays_eq!(compressed, large_input, &mut ctx);
+        assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(FINAL_SCALE_SEEN.load(Ordering::Relaxed), 1);
+
+        // Small array (<= 1024 rows): DeferredEstimate::Sample compresses whole input once and
+        // reuses the output without re-encoding.
+        let small_input = make_urls(512);
+        ENCODE_CALLS.store(0, Ordering::Relaxed);
+        FINAL_SCALE_SEEN.store(0, Ordering::Relaxed);
+        let compressed_small = compressor.compress(&small_input, &mut ctx)?;
+        assert!(compressed_small.is::<Frse>());
+        assert_arrays_eq!(compressed_small, small_input, &mut ctx);
+        assert_eq!(ENCODE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(FINAL_SCALE_SEEN.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_frse_estimate_tracks_prose_and_avoids_random_overfit() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_frse::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+        let config = FrseScheme::DEFAULT.config();
+
+        // High-vocabulary prose (~1.4 MiB): full-array OOS estimate tracks U12 compress closely.
+        let vocab: Vec<String> = (0..1600usize).map(|i| format!("term{i:04}")).collect();
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let prose: Vec<String> = (0..16_384usize)
+            .map(|_| {
+                let mut s = String::with_capacity(96);
+                for w in 0..10 {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    if w > 0 {
+                        s.push(' ');
+                    }
+                    s.push_str(&vocab[((rng >> 33) as usize) % vocab.len()]);
+                }
+                s
+            })
+            .collect();
+        let prose_arr = VarBinViewArray::from_iter_str(prose).into_array();
+        let est = vortex_frse::frse_estimate(&prose_arr, config, &mut ctx)?
+            .expect("non-empty prose estimate");
+        let actual = vortex_frse::frse_compress(&prose_arr, config, &mut ctx)?.nbytes();
+        assert!(
+            est.abs_diff(actual) * 100 <= actual * 8,
+            "prose frse_estimate ({est}) should track actual nbytes ({actual}) within 8%"
+        );
+
+        // Random incompressible binary (~512 KiB): must not overfit and falsely claim compression.
+        let rand_bins: Vec<Vec<u8>> = (0..8_192usize)
+            .map(|_| {
+                let mut row = Vec::with_capacity(64);
+                for _ in 0..8 {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    row.extend_from_slice(&rng.to_le_bytes());
+                }
+                row
+            })
+            .collect();
+        let rand_arr = VarBinViewArray::from_iter_bin(rand_bins).into_array();
+        let rand_est = vortex_frse::frse_estimate(&rand_arr, config, &mut ctx)?
+            .expect("non-empty binary estimate");
+        let rand_actual = vortex_frse::frse_compress(&rand_arr, config, &mut ctx)?.nbytes();
+        assert!(
+            rand_est.abs_diff(rand_actual) * 100 <= rand_actual * 5,
+            "random binary frse_estimate ({rand_est}) should track actual nbytes ({rand_actual}) within 5%"
+        );
         Ok(())
     }
 }

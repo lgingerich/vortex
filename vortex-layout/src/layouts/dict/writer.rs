@@ -223,9 +223,14 @@ impl LayoutStrategy for DictStrategy {
                 (codes_probe, initial_encoder)
             }
         };
-        let should_fallback = codes_probe.is_none();
+        // Fall back if the probe did not pick a dictionary OR if the probe sample alone overflows
+        // `constraints`: when even one `probe_len` block cannot fit in a single dictionary,
+        // cross-chunk dictionary sharing is impossible and `DictLayout` would split every chunk
+        // into multiple sub-chunk dictionaries instead of letting `fallback` coalesce and choose
+        // local compression per block.
+        let should_fallback = initial_encoder.is_none();
         if should_fallback {
-            // first chunk did not compress to dict, or did not exist. Skip dict layout
+            // first chunk did not compress to dict, exceeded dict constraints, or did not exist.
             return self
                 .fallback
                 .write_stream(ctx, segment_sink, stream, eof, session)
@@ -1496,6 +1501,83 @@ mod tests {
         expected_raw.extend(iter::repeat_n("mid", 5));
         expected_raw.extend(iter::repeat_n("hot", 26));
         assert_arrays_eq!(actual, VarBinArray::from(expected_raw), &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn dict_strategy_falls_back_when_probe_overflows_constraints() -> VortexResult<()> {
+        // Probe always emits a Dict, simulating an unbounded local dictionary scheme winning on
+        // the sample even though the sample's distinct values exceed the layout's max_bytes budget.
+        let probe = |chunk: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
+            let chunk = chunk.clone().execute::<Canonical>(ctx)?.into_array();
+            Ok(dict_encode(&chunk, ctx)?.into_array())
+        };
+        let strategy = DictStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            DictLayoutOptions {
+                constraints: super::DictLayoutConstraints {
+                    max_bytes: 256,
+                    max_len: u16::MAX,
+                },
+                probe_len: 64,
+            },
+            Arc::new(probe),
+        );
+
+        let rows: Vec<String> = (0..64)
+            .map(|i| {
+                if i % 2 == 0 {
+                    "0x".to_owned()
+                } else {
+                    format!("{i:08x}-{}", "z".repeat(48))
+                }
+            })
+            .collect();
+        let values =
+            VarBinArray::from(rows.iter().map(String::as_str).collect::<Vec<_>>()).into_array();
+        let dtype = values.dtype().clone();
+        let (mut sequence_id, eof) = SequenceId::root().split();
+        let seq = sequence_id.advance();
+        let segments = Arc::new(TestSegments::default());
+
+        let (is_dict, actual) = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            let layout = strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    SequentialStreamAdapter::new(
+                        dtype,
+                        futures::stream::once(async move {
+                            Ok(SequentialChunk::fully_defined(seq, values))
+                        }),
+                    )
+                    .sendable(),
+                    eof,
+                    &session,
+                )
+                .await?;
+            let is_dict = layout.is::<Dict>();
+            let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
+            let row_count = layout.row_count();
+            let actual = reader
+                .projection_evaluation(
+                    &(0..row_count),
+                    &root().bind(reader.dtype())?,
+                    MaskFuture::new_true(usize::try_from(row_count)?),
+                )?
+                .await?;
+            VortexResult::Ok((is_dict, actual))
+        })?;
+
+        assert!(
+            !is_dict,
+            "DictStrategy must fall back when the probe sample alone overflows DictLayoutConstraints"
+        );
+        let expected = VarBinArray::from(rows.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 

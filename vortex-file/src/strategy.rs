@@ -9,7 +9,11 @@ use std::sync::Arc;
 use vortex_array::dtype::FieldPath;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::SchemeExt;
+use vortex_btrblocks::schemes::binary::BinaryDictScheme;
+use vortex_btrblocks::schemes::decimal::DecimalDictScheme;
+use vortex_btrblocks::schemes::float::FloatDictScheme;
 use vortex_btrblocks::schemes::integer::IntDictScheme;
+use vortex_btrblocks::schemes::string::StringDictScheme;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
 use vortex_error::VortexExpect;
@@ -51,19 +55,24 @@ enum CompressorConfig {
 struct Compressors {
     /// Compresses dictionary codes.
     codes: Arc<dyn CompressorPlugin>,
-    /// Compresses everything else: chunks that dictionary encoding rejects, dictionary values and
-    /// stats tables. It also probes columns for dictionary encoding by default.
+    /// Compresses dictionary values, which are distinct by construction.
+    values: Arc<dyn CompressorPlugin>,
+    /// Compresses everything else: chunks that dictionary encoding rejects and stats tables. It
+    /// also probes columns for dictionary encoding by default.
     full: Arc<dyn CompressorPlugin>,
 }
 
 impl CompressorConfig {
-    /// Splits the configured compressor into the codes and full compressors.
+    /// Splits the configured compressor into the codes, values, and full compressors.
     ///
     /// The codes compressor excludes `IntDictScheme` because `DictStrategy` already
     /// dictionary-encoded the column, and dictionary-encoding its integer codes again would be
-    /// redundant. The full compressor keeps every scheme, so chunks that `DictStrategy` rejects can
-    /// still use integer dictionaries, e.g. for a decimal's most significant part. An opaque
-    /// compressor is used as-is for both.
+    /// redundant. The values compressor excludes all dictionary schemes because `DictEncoder`
+    /// already deduplicated the dictionary values, so every non-null value is unique and
+    /// dictionary-encoding them again can only waste work or add a redundant `Dict` wrapper on
+    /// sampling noise. The full compressor keeps every scheme, so chunks that `DictStrategy`
+    /// rejects can still use local dictionaries, e.g. for a decimal's most significant part or a
+    /// high-byte chunk with local repeats. An opaque compressor is used as-is for all three.
     fn into_compressors(self) -> Compressors {
         match self {
             CompressorConfig::BtrBlocks(builder) => Compressors {
@@ -73,10 +82,23 @@ impl CompressorConfig {
                         .exclude_schemes([IntDictScheme.id()])
                         .build(),
                 ),
+                values: Arc::new(
+                    builder
+                        .clone()
+                        .exclude_schemes([
+                            IntDictScheme.id(),
+                            FloatDictScheme.id(),
+                            DecimalDictScheme.id(),
+                            StringDictScheme.id(),
+                            BinaryDictScheme.id(),
+                        ])
+                        .build(),
+                ),
                 full: Arc::new(builder.build()),
             },
             CompressorConfig::Opaque(compressor) => Compressors {
                 codes: Arc::clone(&compressor),
+                values: Arc::clone(&compressor),
                 full: compressor,
             },
         }
@@ -272,9 +294,11 @@ impl WriteStrategyBuilder {
         );
         let full_compressor = compressors.full;
 
-        // 2.1. | 3.1. compress stats tables and dict values.
+        // 2.1. compress stats tables with the full compressor.
         let compress_then_flat =
             CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&full_compressor));
+        // 3.1. compress deduplicated dictionary values without re-running dictionary schemes.
+        let compress_dict_values = CompressingStrategy::new(Arc::clone(&flat), compressors.values);
 
         // 3. apply dict encoding or fallback
         let probe_compressor = if let Some(probe_compressor) = self.probe_compressor {
@@ -284,7 +308,7 @@ impl WriteStrategyBuilder {
         };
         let dict = DictStrategy::new(
             codes,
-            compress_then_flat.clone(),
+            compress_dict_values,
             fallback,
             DictLayoutOptions {
                 constraints: DictLayoutConstraints {
@@ -359,5 +383,50 @@ impl WriteStrategyBuilder {
         }
 
         Arc::new(table_strategy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::Dict;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_btrblocks::BtrBlocksCompressorBuilder;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use super::CompressorConfig;
+
+    #[test]
+    fn dict_values_compressor_excludes_dictionary_schemes() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        crate::register_default_encodings(&session);
+        crate::enable_all_registered_array_encodings(&session);
+        let compressors =
+            CompressorConfig::BtrBlocks(BtrBlocksCompressorBuilder::from_session(&session))
+                .into_compressors();
+
+        // Low-cardinality strings that the full compressor readily dictionary-encodes.
+        let input = VarBinViewArray::from_iter_str(
+            (0..4096).map(|i| ["alpha-value", "beta-value", "gamma-value"][i % 3]),
+        )
+        .into_array();
+
+        let mut ctx = session.create_execution_ctx();
+        let full_out = compressors.full.compress_chunk(&input, &mut ctx)?;
+        assert!(
+            full_out.is::<Dict>(),
+            "expected full compressor to pick Dict, got {}",
+            full_out.encoding_id()
+        );
+
+        let values_out = compressors.values.compress_chunk(&input, &mut ctx)?;
+        assert!(
+            !values_out.is::<Dict>(),
+            "dict values compressor must exclude dictionary schemes, got {}",
+            values_out.encoding_id()
+        );
+        Ok(())
     }
 }

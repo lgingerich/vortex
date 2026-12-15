@@ -342,3 +342,137 @@ fn candidate_and_scheme_order_codes_by_descending_frequency() -> VortexResult<()
     assert_arrays_eq!(compressed, data.array().clone(), &mut exec_ctx);
     Ok(())
 }
+
+#[test]
+fn probe_adapts_range_size_for_long_repeated_strings() -> VortexResult<()> {
+    // 8,192 rows of ~240-byte strings (~1.9 MiB > MAX_PROBE_BYTES) with 1,024 distinct values
+    // (~240 KiB unique). Shrinking the probe range size keeps probing within budget and admits
+    // the full candidate trial instead of falling back to the 1,024-row sample estimator.
+    let suffix = "x".repeat(220);
+    let distinct_values: Vec<String> = (0..1024)
+        .map(|i| format!("title-{i:08x}-{suffix}"))
+        .collect();
+    let rows: Vec<Option<String>> = (0..8192)
+        .map(|i| Some(distinct_values[i % distinct_values.len()].clone()))
+        .collect();
+    let data = string_data(&rows);
+    let mut exec_ctx = SESSION.create_execution_ctx();
+
+    let (profile, sample) = profile_and_probe(&data, &mut exec_ctx)?;
+    let sample = sample.ok_or_else(|| vortex_err!("adaptive probe should stay within budget"))?;
+    assert!(sample.range_size < PROBE_RANGE_SIZE);
+    assert_eq!(admit_trial(&profile, &sample, None), Admission::Trial);
+
+    let compressor = CascadingCompressor::new(vec![&StringDictScheme]);
+    let verdict = estimate_dictionary(&compressor, &data, None, &mut exec_ctx)?;
+    assert!(matches!(verdict, EstimateVerdict::Ratio(_)));
+    assert!(data.get::<TrialOutput>().is_some());
+    Ok(())
+}
+
+#[test]
+fn probe_rejects_long_unique_strings_above_one_mib() -> VortexResult<()> {
+    // 8,192 unique 512-byte strings (~4 MiB > MAX_PROBE_BYTES) must be rejected by the adaptive
+    // probe rather than falling back to the sample estimator.
+    let suffix = "0".repeat(496);
+    let rows: Vec<Option<String>> = (0..8192)
+        .map(|i| Some(format!("{i:016x}{suffix}")))
+        .collect();
+    let data = string_data(&rows);
+    let mut exec_ctx = SESSION.create_execution_ctx();
+
+    let (profile, sample) = profile_and_probe(&data, &mut exec_ctx)?;
+    let sample = sample.ok_or_else(|| vortex_err!("adaptive probe should stay within budget"))?;
+    assert_eq!(admit_trial(&profile, &sample, None), Admission::Reject);
+
+    let compressor = CascadingCompressor::new(vec![&StringDictScheme]);
+    assert!(matches!(
+        estimate_dictionary(&compressor, &data, None, &mut exec_ctx)?,
+        EstimateVerdict::Skip
+    ));
+    Ok(())
+}
+
+#[test]
+fn estimated_distinct_bytes_handles_bimodal_length_skew() -> VortexResult<()> {
+    let mut exec_ctx = SESSION.create_execution_ctx();
+
+    // Case 1: hot 2-byte constant (50%) + unique 1,600-byte payloads (50%).
+    // True distinct bytes are ~99.9% of total (~6.55 MiB > MAX_DICTIONARY_BYTES), even though
+    // `distinct * mean_len` would under-estimate by ~2x.
+    let long_suffix = "a".repeat(1584);
+    let hot_short: Vec<Option<String>> = (0..8192)
+        .map(|i| {
+            if i % 2 == 0 {
+                Some("0x".to_owned())
+            } else {
+                Some(format!("{i:016x}{long_suffix}"))
+            }
+        })
+        .collect();
+    let data = string_data(&hot_short);
+    let (profile, sample) = profile_and_probe(&data, &mut exec_ctx)?;
+    let sample = sample.ok_or_else(|| vortex_err!("probe should adapt within budget"))?;
+    let est_bytes = sample.estimated_distinct_bytes(&profile);
+    assert!(
+        est_bytes > profile.value_bytes as f64 * 0.90,
+        "hot-short bimodal distinct bytes ({est_bytes}) should reflect long unique tail ({})",
+        profile.value_bytes
+    );
+    assert_ne!(admit_trial(&profile, &sample, None), Admission::Trial);
+
+    // Case 2: hot 2,000-byte constant (50%) + unique 16-byte IDs (50%).
+    // True distinct bytes are ~67 KiB (2 KB + 4,096 * 16 B), well within MAX_DICTIONARY_BYTES,
+    // even though `distinct * mean_len` would over-estimate at >4 MiB.
+    let hot_blob = "b".repeat(2000);
+    let hot_long: Vec<Option<String>> = (0..8192)
+        .map(|i| {
+            if i % 2 == 0 {
+                Some(hot_blob.clone())
+            } else {
+                Some(format!("{i:016x}"))
+            }
+        })
+        .collect();
+    let data2 = string_data(&hot_long);
+    let (profile2, sample2) = profile_and_probe(&data2, &mut exec_ctx)?;
+    let sample2 = sample2.ok_or_else(|| vortex_err!("probe should adapt within budget"))?;
+    let est_bytes2 = sample2.estimated_distinct_bytes(&profile2);
+    assert!(
+        est_bytes2 < 200_000.0,
+        "hot-long bimodal distinct bytes ({est_bytes2}) should stay near true ~67 KiB, not mean*distinct"
+    );
+    assert_eq!(admit_trial(&profile2, &sample2, None), Admission::Trial);
+    Ok(())
+}
+
+#[test]
+fn finite_good_turing_cap_prevents_chao1_blowup_on_hot_constant_plus_unique_tail()
+-> VortexResult<()> {
+    // 66% repeated constant 512-byte value + 34% unique 512-byte values (~4 MiB total, ~1.4 MiB
+    // unique). With zero doubletons in the adaptive probe, uncapped Chao1 jumps to 8,192 (100%
+    // unique) and rejects Dictionary; the Good-Turing finite ceiling estimates ~34% distinct.
+    let zero_blob = "0".repeat(512);
+    let tail_pad = "f".repeat(496);
+    let rows: Vec<Option<String>> = (0..8192)
+        .map(|i| {
+            if i % 3 != 0 {
+                Some(zero_blob.clone())
+            } else {
+                Some(format!("{i:016x}{tail_pad}"))
+            }
+        })
+        .collect();
+    let data = string_data(&rows);
+    let mut exec_ctx = SESSION.create_execution_ctx();
+
+    let (profile, sample) = profile_and_probe(&data, &mut exec_ctx)?;
+    let sample = sample.ok_or_else(|| vortex_err!("probe should adapt within budget"))?;
+    let est_distinct = sample.estimated_distinct(profile.valid_rows);
+    assert!(
+        est_distinct < 3500.0 && est_distinct > 2000.0,
+        "expected ~2,731 distinct entries, got {est_distinct}"
+    );
+    assert_eq!(admit_trial(&profile, &sample, None), Admission::Trial);
+    Ok(())
+}

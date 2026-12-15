@@ -77,6 +77,13 @@ const PROBE_RANGE_COUNT: u32 = 128;
 /// inputs before the full probe.
 const HEAD_PROBE_RANGE_SIZE: u32 = 16;
 
+/// Minimum adjacent rows per probe range when shrinking the probe to fit [`MAX_PROBE_BYTES`].
+///
+/// Keeping at least two adjacent rows per range preserves adjacent-pair run estimation while
+/// allowing the probe to stay within [`MAX_PROBE_BYTES`] on long-string columns (up to ~4 KiB
+/// mean length across [`PROBE_RANGE_COUNT`] ranges).
+const MIN_PROBE_RANGE_SIZE: u32 = 2;
+
 /// Requires a head probe this large before it may reject an incomplete input.
 ///
 /// A distributed sample of 1024 values without a single repeat means the input holds hundreds of
@@ -121,13 +128,33 @@ fn estimate_bytes_dictionary(
         return Ok(EstimateVerdict::Skip);
     }
 
-    if ProbeSample::new(&array, &profile.validity, HEAD_PROBE_RANGE_SIZE).is_some_and(|head| {
-        head.is_unique() && admit_trial(&profile, &head, best_so_far) == Admission::Reject
-    }) {
+    let head = ProbeSample::new_bounded(
+        &array,
+        &profile.validity,
+        HEAD_PROBE_RANGE_SIZE,
+        MIN_PROBE_RANGE_SIZE,
+    );
+    if let Some(head) = &head
+        && head.is_unique()
+        && admit_trial(&profile, head, best_so_far) == Admission::Reject
+    {
         return Ok(EstimateVerdict::Skip);
     }
 
-    let Some(sample) = ProbeSample::new(&array, &profile.validity, PROBE_RANGE_SIZE) else {
+    let sample = match head {
+        // If the head probe already covered the whole array or had to shrink below
+        // `HEAD_PROBE_RANGE_SIZE` to stay inside `MAX_PROBE_BYTES`, no wider range can fit.
+        Some(head) if head.complete || head.range_size < HEAD_PROBE_RANGE_SIZE => Some(head),
+        Some(head) => ProbeSample::new_bounded(
+            &array,
+            &profile.validity,
+            PROBE_RANGE_SIZE,
+            head.range_size.saturating_mul(2),
+        )
+        .or(Some(head)),
+        None => None,
+    };
+    let Some(sample) = sample else {
         return sample_verdict(
             scheme,
             compressor,
@@ -249,22 +276,23 @@ impl InputProfile {
             validity,
         })
     }
-
-    /// Returns the mean length of a non-null value.
-    fn mean_value_bytes(&self) -> f64 {
-        self.value_bytes as f64 / self.valid_rows as f64
-    }
 }
 
 /// Summarizes complete values from distributed ranges of the input.
 #[derive(Debug, PartialEq)]
 struct ProbeSample {
+    /// Adjacent rows requested per probe range for this sample.
+    range_size: u32,
     /// Counts probed non-null rows.
     rows: usize,
     /// Counts distinct probed non-null values.
     distinct: usize,
+    /// Sums the byte lengths of distinct probed non-null values.
+    distinct_value_bytes: usize,
     /// Counts distinct values that occur exactly once in the probe.
     singletons: usize,
+    /// Sums the byte lengths of distinct values that occur exactly once in the probe.
+    singleton_value_bytes: usize,
     /// Counts distinct values that occur exactly twice in the probe.
     doubletons: usize,
     /// Counts adjacent row pairs within a probe range.
@@ -276,22 +304,32 @@ struct ProbeSample {
 }
 
 impl ProbeSample {
-    /// Probes `range_size` adjacent rows from each range, or returns `None` when the probed values
-    /// exceed the probe budget.
-    fn new(array: &ArrayView<'_, VarBinView>, validity: &Mask, range_size: u32) -> Option<Self> {
-        let views = array.views();
-        let ranges = sample_slices(array.len(), range_size, PROBE_RANGE_COUNT);
-        let complete = matches!(ranges.as_slice(), [(0, end)] if *end == array.len());
+    /// Probes up to `max_range_size` adjacent rows from each range, halving the range size down to
+    /// [`MIN_PROBE_RANGE_SIZE`] when needed to stay within [`MAX_PROBE_BYTES`]. Returns `None` if
+    /// even the minimum range size exceeds [`MAX_PROBE_BYTES`].
+    #[cfg(test)]
+    fn new(
+        array: &ArrayView<'_, VarBinView>,
+        validity: &Mask,
+        max_range_size: u32,
+    ) -> Option<Self> {
+        Self::new_bounded(array, validity, max_range_size, MIN_PROBE_RANGE_SIZE)
+    }
 
-        let probe_bytes = ranges
-            .iter()
-            .flat_map(|&(start, end)| start..end)
-            .filter(|&index| validity.value(index))
-            .map(|index| views[index].len() as usize)
-            .sum::<usize>();
-        if probe_bytes > MAX_PROBE_BYTES {
-            return None;
-        }
+    /// Probes the largest power-of-two range size in `[min_range_size, max_range_size]` whose
+    /// non-null value bytes fit within [`MAX_PROBE_BYTES`], or returns `None` if none fits.
+    fn new_bounded(
+        array: &ArrayView<'_, VarBinView>,
+        validity: &Mask,
+        max_range_size: u32,
+        min_range_size: u32,
+    ) -> Option<Self> {
+        let views = array.views();
+        let ProbeRanges {
+            range_size,
+            ranges,
+            complete,
+        } = fit_probe_ranges(array, validity, max_range_size, min_range_size)?;
 
         let mut counts = HashMap::<&[u8], u32>::new();
         let mut adjacent_pairs = 0;
@@ -313,15 +351,32 @@ impl ProbeSample {
             }
         }
 
-        let rows = counts.values().map(|&count| count as usize).sum::<usize>();
+        let mut rows = 0usize;
+        let mut distinct_value_bytes = 0usize;
+        let mut singletons = 0usize;
+        let mut singleton_value_bytes = 0usize;
+        let mut doubletons = 0usize;
+        for (&value, &count) in &counts {
+            rows += count as usize;
+            distinct_value_bytes += value.len();
+            if count == 1 {
+                singletons += 1;
+                singleton_value_bytes += value.len();
+            } else if count == 2 {
+                doubletons += 1;
+            }
+        }
         if rows == 0 {
             return None;
         }
         Some(Self {
+            range_size,
             rows,
             distinct: counts.len(),
-            singletons: counts.values().filter(|&&count| count == 1).count(),
-            doubletons: counts.values().filter(|&&count| count == 2).count(),
+            distinct_value_bytes,
+            singletons,
+            singleton_value_bytes,
+            doubletons,
             adjacent_pairs,
             adjacent_changes,
             complete,
@@ -335,9 +390,11 @@ impl ProbeSample {
 
     /// Estimates the number of distinct non-null values in the complete input.
     ///
-    /// Uses the Chao1 estimator, which tends to under-count. An under-count only costs a trial
-    /// that the complete dictionary then rejects, while an over-count would skip a dictionary
-    /// that wins.
+    /// Uses the Chao1 estimator bounded by the Good-Turing finite-population ceiling
+    /// `distinct + (valid_rows - rows) * (singletons / rows)`. Asymptotic Chao1 can jump to
+    /// `valid_rows` (100% unique) on bimodal "hot constant + unique tail" inputs where
+    /// `doubletons == 0`; the Good-Turing ceiling bounds unseen entries by the sampled singleton
+    /// rate applied to the remaining unsampled rows while preserving Chao1 everywhere else.
     fn estimated_distinct(&self, valid_rows: usize) -> f64 {
         let distinct = self.distinct as f64;
         if self.complete {
@@ -345,12 +402,37 @@ impl ProbeSample {
         }
         let singletons = self.singletons as f64;
         let doubletons = self.doubletons as f64;
-        let unseen = if self.doubletons > 0 {
+        let chao1_unseen = if self.doubletons > 0 {
             singletons * singletons / (2.0 * doubletons)
         } else {
             singletons * (singletons - 1.0) / 2.0
         };
+        let remaining_rows = valid_rows.saturating_sub(self.rows) as f64;
+        let finite_unseen_cap = remaining_rows * (singletons / self.rows as f64);
+        let unseen = chao1_unseen.min(finite_unseen_cap);
         (distinct + unseen).min(valid_rows as f64)
+    }
+
+    /// Estimates the total byte length of all distinct non-null values in the complete input.
+    ///
+    /// Exact when the probe covered every row. Otherwise, combines the observed distinct bytes
+    /// with Chao1's unseen-entry count scaled by the smaller of the singleton and distinct mean
+    /// lengths. This stays accurate under bimodal length skew in either direction (hot short
+    /// constants mixed with long unique payloads, or hot long constants mixed with short tails)
+    /// while remaining conservative against single-outlier distortion.
+    fn estimated_distinct_bytes(&self, profile: &InputProfile) -> f64 {
+        if self.complete {
+            return self.distinct_value_bytes as f64;
+        }
+        let distinct = self.estimated_distinct(profile.valid_rows);
+        let unseen = (distinct - self.distinct as f64).max(0.0);
+        let distinct_mean = self.distinct_value_bytes as f64 / self.distinct as f64;
+        let tail_mean = if self.singletons > 0 {
+            (self.singleton_value_bytes as f64 / self.singletons as f64).min(distinct_mean)
+        } else {
+            distinct_mean
+        };
+        (self.distinct_value_bytes as f64 + unseen * tail_mean).min(profile.value_bytes as f64)
     }
 
     /// Estimates the fraction of rows that start a new run of equal values.
@@ -359,7 +441,54 @@ impl ProbeSample {
             return 1.0;
         }
         (self.adjacent_changes as f64 / self.adjacent_pairs as f64)
-            .max(1.0 / f64::from(PROBE_RANGE_SIZE))
+            .max(1.0 / f64::from(self.range_size))
+    }
+}
+
+/// Stratified row ranges selected for a probe within [`MAX_PROBE_BYTES`].
+struct ProbeRanges {
+    /// Adjacent rows requested per probe range.
+    range_size: u32,
+    /// Half-open row ranges into the probed array.
+    ranges: Vec<(usize, usize)>,
+    /// Whether `ranges` covers every row of the array.
+    complete: bool,
+}
+
+/// Selects the largest power-of-two range size in `[min_range_size, max_range_size]` whose
+/// sampled non-null value bytes fit within [`MAX_PROBE_BYTES`].
+fn fit_probe_ranges(
+    array: &ArrayView<'_, VarBinView>,
+    validity: &Mask,
+    max_range_size: u32,
+    min_range_size: u32,
+) -> Option<ProbeRanges> {
+    let views = array.views();
+    let mut range_size = max_range_size;
+    loop {
+        if range_size < min_range_size {
+            return None;
+        }
+        let ranges = sample_slices(array.len(), range_size, PROBE_RANGE_COUNT);
+        let complete = matches!(ranges.as_slice(), [(0, end)] if *end == array.len());
+        let probe_bytes = ranges
+            .iter()
+            .flat_map(|&(start, end)| start..end)
+            .filter(|&index| validity.value(index))
+            .map(|index| views[index].len() as usize)
+            .sum::<usize>();
+        if probe_bytes <= MAX_PROBE_BYTES {
+            return Some(ProbeRanges {
+                range_size,
+                ranges,
+                complete,
+            });
+        }
+        let next = range_size / 2;
+        if next < min_range_size {
+            return None;
+        }
+        range_size = next;
     }
 }
 
@@ -388,15 +517,16 @@ fn admit_trial(
         None => 1.0,
     };
     let distinct = sample.estimated_distinct(profile.valid_rows);
+    let distinct_bytes = sample.estimated_distinct_bytes(profile);
     let has_nulls = profile.valid_rows < profile.rows;
     let entries = distinct + f64::from(u8::from(has_nulls));
     let values_ratio = best_ratio.min(MAX_VALUES_RATIO);
-    if optimistic_ratio(profile, sample, entries, values_ratio) <= best_ratio {
+    if optimistic_ratio(profile, sample, entries, distinct_bytes, values_ratio) <= best_ratio {
         return Admission::Reject;
     }
 
     if entries > MAX_DICTIONARY_ENTRIES as f64
-        || distinct * profile.mean_value_bytes() > MAX_DICTIONARY_BYTES as f64
+        || distinct_bytes > MAX_DICTIONARY_BYTES as f64
         || profile.value_bytes > MAX_DICTIONARY_INPUT_BYTES
         || profile.rows.saturating_mul(TRIAL_CODE_BYTES) > MAX_DICTIONARY_CODE_BYTES
     {
@@ -405,7 +535,8 @@ fn admit_trial(
     Admission::Trial
 }
 
-/// Estimates the compression ratio of a dictionary with `entries` values.
+/// Estimates the compression ratio of a dictionary with `entries` values occupying
+/// `distinct_bytes` of value payload.
 ///
 /// The model assumes dictionary values compress by `values_ratio`, and that codes compress to their
 /// bit width over the runs the probe saw.
@@ -413,9 +544,10 @@ fn optimistic_ratio(
     profile: &InputProfile,
     sample: &ProbeSample,
     entries: f64,
+    distinct_bytes: f64,
     values_ratio: f64,
 ) -> f64 {
-    let values_bytes = entries * (profile.mean_value_bytes() + size_of::<BinaryView>() as f64);
+    let values_bytes = distinct_bytes + entries * size_of::<BinaryView>() as f64;
     let code_bits = entries.max(2.0).log2().ceil();
     let code_bytes = profile.rows as f64 * sample.run_start_fraction() * code_bits / 8.0;
     profile.uncompressed_nbytes as f64 / (values_bytes / values_ratio + code_bytes).max(1.0)

@@ -152,6 +152,29 @@ pub(super) fn canonicalize_frse(
         }
     }
 
+    if (page.total_raw_bytes() as usize) <= MAX_BUFFER_LEN {
+        let mut out_bytes = Vec::new();
+        let mut views = Vec::new();
+        let has_outlined = page
+            .decode()
+            .range_views(range, 0, &mut out_bytes, &mut views)
+            .map_err(|e| vortex_err!("FRSE view decode failed: {e}"))?;
+        let buffers: Arc<[ByteBuffer]> = if has_outlined {
+            Arc::from([ByteBuffer::from(out_bytes)])
+        } else {
+            Arc::from([])
+        };
+        return Ok(unsafe {
+            VarBinViewArray::new_unchecked(
+                u128_vec_to_views(views),
+                buffers,
+                array.dtype().clone(),
+                validity,
+            )
+            .into_array()
+        });
+    }
+
     let (out_bytes, offsets) = decode_frse_slice(array)?;
     let (buffers, views) =
         build_views_from_offsets(0, MAX_BUFFER_LEN, ByteBuffer::from(out_bytes), &offsets);

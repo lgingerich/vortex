@@ -15,16 +15,37 @@ use crate::Frse;
 use crate::compute::run_page_filter;
 
 /// Returns `true` when FRSE's byte-level ASCII case-insensitive `LIKE` is 100% equivalent to
-/// Unicode `ILIKE` even on non-ASCII UTF-8 haystacks:
+/// Unicode `ILIKE` on `page`:
 /// - `pattern` is pure ASCII (UTF-8 guarantees multi-byte codepoints never contain `0x00..=0x7F`),
 /// - `pattern` contains no `_` wildcard (which matches one Unicode scalar value, not one byte),
-/// - `pattern` contains no `k`/`K` or `s`/`S` (the only ASCII letters in Unicode simple
-///   case-folding that fold to non-ASCII codepoints: `U+212A` 'K' and `U+017F` 'ſ').
-fn ascii_ilike_is_unicode_exact(pattern: &str) -> bool {
-    pattern.is_ascii()
-        && !pattern
-            .bytes()
-            .any(|b| matches!(b, b'_' | b'k' | b'K' | b's' | b'S'))
+/// - if `page` is non-ASCII, neither of the two non-ASCII codepoints that Unicode simple
+///   case-folding maps to ASCII letters can appear in `page` when referenced by `pattern`:
+///   `U+212A` 'K' (`[0xE2, 0x84, 0xAA]` -> `k`/`K`) and `U+017F` 'ſ' (`[0xC5, 0xBF]` -> `s`/`S`).
+fn ascii_ilike_is_unicode_exact(pattern: &str, page: frse::FrsePage<'_>) -> bool {
+    if !pattern.is_ascii() {
+        return false;
+    }
+    if page.is_ascii() {
+        return true;
+    }
+    let mut has_k = false;
+    let mut has_s = false;
+    for b in pattern.bytes() {
+        match b {
+            b'_' => return false,
+            b'k' | b'K' => has_k = true,
+            b's' | b'S' => has_s = true,
+            _ => {}
+        }
+    }
+    let prune = page.prune();
+    if has_k && prune.might_contain(b"\xE2\x84\xAA") {
+        return false;
+    }
+    if has_s && prune.might_contain(b"\xC5\xBF") {
+        return false;
+    }
+    true
 }
 
 impl LikeKernel for Frse {
@@ -58,9 +79,7 @@ impl LikeKernel for Frse {
         // whenever either the block is pure ASCII or the pattern is guaranteed Unicode-exact on
         // arbitrary UTF-8 haystacks; otherwise let Vortex fall back to canonical Unicode `Like`.
         if options.case_insensitive {
-            let can_use_ascii_fast_path = pattern_str.is_ascii()
-                && (page.is_ascii() || ascii_ilike_is_unicode_exact(pattern_str));
-            if !can_use_ascii_fast_path {
+            if !ascii_ilike_is_unicode_exact(pattern_str, page) {
                 return Ok(None);
             }
             let matches = run_page_filter(array, page, "like", |filter, words| {

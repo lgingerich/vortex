@@ -27,6 +27,11 @@ use crate::Scheme;
 /// Row-count cutoff matching `vortex_compressor`'s whole-input sample window (`64 * 16 = 1024`),
 /// below which [`DeferredEstimate::Sample`] compresses the entire array once and reuses the output.
 const WHOLE_INPUT_SAMPLE_ROWS_MAX: usize = 1024;
+/// Minimum non-sample chunk size for FRSE in BtrBlocks. Tiny arrays (e.g. 10-row enum dictionary
+/// value tables) can beat `VarBinView`'s 16 B/row view header by a few dozen bytes while adding
+/// page-open and decode overhead on every batch; leave them as zero-cost `VarBinView`.
+const MIN_FRSE_ROWS: usize = 64;
+const MIN_FRSE_UNCOMPRESSED_BYTES: usize = 1024;
 
 /// Adaptive, queryable FRSE string and binary compression scheme.
 ///
@@ -85,8 +90,15 @@ impl Scheme for FrseScheme {
         &self,
         data: &ArrayAndStats,
         compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
+        exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
+        if !compress_ctx.is_sample()
+            && (data.array().len() < MIN_FRSE_ROWS
+                || uncompressed_size_in_bytes(data.array(), exec_ctx).unwrap_or(0)
+                    < MIN_FRSE_UNCOMPRESSED_BYTES)
+        {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
         // Small arrays (<= 1024 rows) and nested sample trials run `DeferredEstimate::Sample` so
         // BtrBlocks compresses the array once and reuses the exact output if FRSE wins.
         if compress_ctx.is_sample() || data.array().len() <= WHOLE_INPUT_SAMPLE_ROWS_MAX {
@@ -366,6 +378,29 @@ mod tests {
             rand_est.abs_diff(rand_actual) * 100 <= rand_actual * 5,
             "random binary frse_estimate ({rand_est}) should track actual nbytes ({rand_actual}) within 5%"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_frse_scheme_skips_tiny_enum_dictionary() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_frse::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        let services = [
+            "cart", "checkout", "payment", "auth", "search", "catalog", "shipping", "billing",
+            "profile", "orders",
+        ];
+        let input = VarBinViewArray::from_iter_str(services).into_array();
+        let compressor = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&FrseScheme::DEFAULT)
+            .build();
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert!(
+            !compressed.is::<Frse>(),
+            "tiny 10-row enum dictionary must stay VarBinView rather than wrapping in Frse"
+        );
+        assert_arrays_eq!(compressed, input, &mut ctx);
         Ok(())
     }
 }

@@ -22,7 +22,6 @@ mod tests;
 pub use array::*;
 pub use compress::*;
 pub use frse::CodecConfig;
-pub use frse::CompressionLevel;
 pub use frse::DecodeOptions;
 pub use frse::FrseBuf;
 pub use frse::FrseCodec;

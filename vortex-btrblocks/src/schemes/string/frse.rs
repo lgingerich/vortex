@@ -14,7 +14,6 @@ use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_frse::CodecConfig;
-use vortex_frse::CompressionLevel;
 use vortex_frse::Frse;
 use vortex_frse::frse_compress;
 use vortex_frse::frse_estimate;
@@ -57,11 +56,8 @@ impl FrseScheme {
 
     /// The [`CodecConfig`] used by this scheme.
     pub fn config(&self) -> CodecConfig {
-        self.config.unwrap_or_else(|| {
-            CodecConfig::default()
-                .with_compression_level(CompressionLevel::Best)
-                .with_whole_dictionary(false)
-        })
+        self.config
+            .unwrap_or_else(|| CodecConfig::default().with_whole_dictionary(false))
     }
 }
 

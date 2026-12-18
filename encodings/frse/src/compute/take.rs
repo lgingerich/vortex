@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use frse::WholeDictView;
 use num_traits::ToPrimitive;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
@@ -12,10 +13,12 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::TakeExecute;
 use vortex_array::arrays::dict::take_referenced;
+use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::build_views::MAX_BUFFER_LEN;
 use vortex_array::arrays::varbinview::build_views::build_views;
 use vortex_array::arrays::varbinview::build_views::build_views_from_offsets;
 use vortex_array::match_each_integer_ptype;
+use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -24,6 +27,8 @@ use vortex_mask::Mask;
 
 use crate::Frse;
 use crate::FrseArrayExt;
+use crate::canonical::build_dict_views;
+use crate::canonical::u128_vec_to_views;
 
 /// Below this many rows, dense takes decode the whole block rather than building a row bitmap.
 const MIN_GATHER_LEN: usize = 1024;
@@ -114,12 +119,55 @@ fn take_direct(
         )?
     });
 
+    let page = array.data().page();
+    if let Some(wd) = page.whole_dictionary()
+        && let Some(taken) = take_whole_dictionary(
+            array,
+            wd,
+            &row_ids,
+            valid_positions.as_deref(),
+            indices_prim.len(),
+            &dtype,
+            &validity,
+        )?
+    {
+        return Ok(taken);
+    }
+
     let mut out_bytes = Vec::new();
-    let mut offsets = Vec::new();
-    array
-        .data()
-        .page()
+    let mut dense_views = Vec::new();
+    match page
         .decode()
+        .indices_views(&row_ids, 0, &mut out_bytes, &mut dense_views)
+    {
+        Ok(has_outlined) if out_bytes.len() <= MAX_BUFFER_LEN => {
+            let views = match valid_positions {
+                None => dense_views,
+                Some(positions) => {
+                    let mut scattered = vec![0u128; indices_prim.len()];
+                    for (k, &pos) in positions.iter().enumerate() {
+                        scattered[pos] = dense_views[k];
+                    }
+                    scattered
+                }
+            };
+            let buffers: Arc<[ByteBuffer]> = if has_outlined {
+                Arc::from([ByteBuffer::from(out_bytes)])
+            } else {
+                Arc::from([])
+            };
+            return Ok(unsafe {
+                VarBinViewArray::new_unchecked(u128_vec_to_views(views), buffers, dtype, validity)
+            }
+            .into_array());
+        }
+        Ok(_) | Err(frse::FrseError::OffsetOverflow { .. }) => {}
+        Err(e) => return Err(vortex_err!("FRSE take decode failed: {e}")),
+    }
+
+    out_bytes.clear();
+    let mut offsets = Vec::new();
+    page.decode()
         .indices(&row_ids, &mut out_bytes, &mut offsets)
         .map_err(|e| vortex_err!("FRSE take decode failed: {e}"))?;
 
@@ -137,6 +185,157 @@ fn take_direct(
         unsafe { VarBinViewArray::new_unchecked(views, Arc::from(buffers), dtype, validity) }
             .into_array(),
     )
+}
+
+/// Zero-copy / single-materialization take for `WholeDictionary` pages.
+///
+/// Mirrors `filter_whole_dictionary`: shares the wire flat-dictionary buffer (or materializes a
+/// compact dictionary once when enough rows are taken) and gathers 16-byte views without copying
+/// string payloads.
+fn take_whole_dictionary(
+    array: ArrayView<'_, Frse>,
+    wd: WholeDictView<'_>,
+    row_ids: &[u32],
+    valid_positions: Option<&[usize]>,
+    out_len: usize,
+    dtype: &vortex_array::dtype::DType,
+    validity: &Validity,
+) -> VortexResult<Option<ArrayRef>> {
+    let dict_count = wd.dictionary_count() as usize;
+
+    if let (Some(flat_range), Some(dict_data)) = (wd.flat_bytes_range(), wd.dictionary_data()) {
+        if flat_range.len() > MAX_BUFFER_LEN {
+            return Ok(None);
+        }
+
+        if row_ids.len() < dict_count {
+            let mut has_outlined = false;
+            let views = gather_take_views(row_ids, valid_positions, out_len, |row_id| {
+                let dict_id = wd
+                    .id_at(row_id)
+                    .map_err(|e| vortex_err!("FRSE whole-dict id_at failed: {e}"))?;
+                let start = wd.dictionary_offset(dict_id).unwrap_or(0);
+                let end = wd.dictionary_offset(dict_id + 1).unwrap_or(start);
+                let entry = &dict_data[start as usize..end as usize];
+                has_outlined |= entry.len() > BinaryView::MAX_INLINED_SIZE;
+                Ok(BinaryView::make_view(entry, 0, start).as_u128())
+            })?;
+            let buffers: Arc<[ByteBuffer]> = if has_outlined {
+                Arc::from([array.data().wire_bytes().slice(flat_range)])
+            } else {
+                Arc::from([])
+            };
+            return Ok(Some(
+                unsafe {
+                    VarBinViewArray::new_unchecked(
+                        u128_vec_to_views(views),
+                        buffers,
+                        dtype.clone(),
+                        validity.clone(),
+                    )
+                }
+                .into_array(),
+            ));
+        }
+
+        let mut start = wd.dictionary_offset(0).unwrap_or(0);
+        let (dict_views, has_outlined) = build_dict_views(
+            dict_data,
+            dict_count,
+            (0..wd.dictionary_count()).map(|id| {
+                let end = wd.dictionary_offset(id + 1).unwrap_or(start);
+                let span = (start, end);
+                start = end;
+                span
+            }),
+        );
+        let views = gather_take_views(row_ids, valid_positions, out_len, |row_id| {
+            let dict_id = wd
+                .id_at(row_id)
+                .map_err(|e| vortex_err!("FRSE whole-dict id_at failed: {e}"))?;
+            Ok(dict_views[dict_id as usize])
+        })?;
+        let buffers: Arc<[ByteBuffer]> = if has_outlined {
+            Arc::from([array.data().wire_bytes().slice(flat_range)])
+        } else {
+            Arc::from([])
+        };
+        return Ok(Some(
+            unsafe {
+                VarBinViewArray::new_unchecked(
+                    u128_vec_to_views(views),
+                    buffers,
+                    dtype.clone(),
+                    validity.clone(),
+                )
+            }
+            .into_array(),
+        ));
+    }
+
+    let materialize_threshold = (dict_count / 2).max(32);
+    if row_ids.len() < materialize_threshold {
+        return Ok(None);
+    }
+
+    let mut dict_data = Vec::new();
+    let mut dict_offsets = Vec::new();
+    wd.materialize_dict(&mut dict_data, &mut dict_offsets);
+    if dict_data.len() > MAX_BUFFER_LEN {
+        return Ok(None);
+    }
+
+    let (dict_views, has_outlined) = build_dict_views(
+        &dict_data,
+        dict_count,
+        dict_offsets.windows(2).map(|w| (w[0], w[1])),
+    );
+    let views = gather_take_views(row_ids, valid_positions, out_len, |row_id| {
+        let dict_id = wd
+            .id_at(row_id)
+            .map_err(|e| vortex_err!("FRSE whole-dict id_at failed: {e}"))?;
+        Ok(dict_views[dict_id as usize])
+    })?;
+    let buffers: Arc<[ByteBuffer]> = if has_outlined {
+        Arc::from([ByteBuffer::from(dict_data)])
+    } else {
+        Arc::from([])
+    };
+    Ok(Some(
+        unsafe {
+            VarBinViewArray::new_unchecked(
+                u128_vec_to_views(views),
+                buffers,
+                dtype.clone(),
+                validity.clone(),
+            )
+        }
+        .into_array(),
+    ))
+}
+
+fn gather_take_views(
+    row_ids: &[u32],
+    valid_positions: Option<&[usize]>,
+    out_len: usize,
+    mut view_for_row: impl FnMut(u32) -> VortexResult<u128>,
+) -> VortexResult<Vec<u128>> {
+    match valid_positions {
+        None => {
+            let mut views = Vec::with_capacity(row_ids.len());
+            for &row_id in row_ids {
+                views.push(view_for_row(row_id)?);
+            }
+            Ok(views)
+        }
+        Some(positions) => {
+            let mut views = vec![0u128; out_len];
+            for (&row_id, &pos) in row_ids.iter().zip(positions.iter()) {
+                views[pos] = view_for_row(row_id)?;
+            }
+            Ok(views)
+        }
+    }
 }
 
 fn collect_row_ids<P: ToPrimitive + Copy>(

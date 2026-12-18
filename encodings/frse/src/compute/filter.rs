@@ -70,6 +70,32 @@ impl FilterKernel for Frse {
                     Ok(())
                 })?;
 
+                let validity = array.array_validity().filter(mask)?;
+                if (page.total_raw_bytes() as usize) <= MAX_BUFFER_LEN {
+                    let mut out_bytes = Vec::new();
+                    let mut views = Vec::new();
+                    let has_outlined = page
+                        .decode()
+                        .indices_views(&row_ids, 0, &mut out_bytes, &mut views)
+                        .map_err(|e| vortex_err!("FRSE filter view decode failed: {e}"))?;
+                    let buffers: Arc<[ByteBuffer]> = if has_outlined {
+                        Arc::from([ByteBuffer::from(out_bytes)])
+                    } else {
+                        Arc::from([])
+                    };
+                    return Ok(Some(
+                        unsafe {
+                            VarBinViewArray::new_unchecked(
+                                u128_vec_to_views(views),
+                                buffers,
+                                array.dtype().clone(),
+                                validity,
+                            )
+                        }
+                        .into_array(),
+                    ));
+                }
+
                 let mut out_bytes = Vec::new();
                 let mut offsets = Vec::new();
                 page.decode()
@@ -82,7 +108,6 @@ impl FilterKernel for Frse {
                     ByteBuffer::from(out_bytes),
                     &offsets,
                 );
-                let validity = array.array_validity().filter(mask)?;
                 Ok(Some(
                     unsafe {
                         VarBinViewArray::new_unchecked(

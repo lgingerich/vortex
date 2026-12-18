@@ -22,6 +22,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::ExecutionResult;
 use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
+use vortex_array::arrays::varbinview::build_views::MAX_BUFFER_LEN;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::VarBinBuilder;
@@ -44,8 +45,10 @@ use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
 
+use crate::canonical::build_dict_views;
 use crate::canonical::canonicalize_frse;
 use crate::canonical::decode_frse_slice;
+use crate::canonical::u128_vec_to_views;
 
 mod plugin;
 
@@ -367,10 +370,81 @@ impl VTable for Frse {
             vortex_bail!("append_to_builder for Frse requires a variable-binary builder")
         };
 
+        if array.is_empty() {
+            return Ok(());
+        }
+
         let validity = array
             .array()
             .validity()?
             .execute_mask(array.array().len(), ctx)?;
+        let data = array.data();
+        let page = data.page();
+        let range = data.slice_u32_range();
+
+        if let Some(wd) = page.whole_dictionary() {
+            let dict = if let (Some(flat_range), Some(dict_data)) =
+                (wd.flat_bytes_range(), wd.dictionary_data())
+            {
+                (flat_range.len() <= MAX_BUFFER_LEN).then(|| {
+                    let dict_count = wd.dictionary_count();
+                    let mut start = wd.dictionary_offset(0).unwrap_or(0);
+                    let (dict_views, has_outlined) = build_dict_views(
+                        dict_data,
+                        dict_count as usize,
+                        (0..dict_count).map(|id| {
+                            let end = wd.dictionary_offset(id + 1).unwrap_or(start);
+                            let span = (start, end);
+                            start = end;
+                            span
+                        }),
+                    );
+                    let buffer = has_outlined.then(|| data.wire_bytes().slice(flat_range));
+                    (u128_vec_to_views(dict_views), buffer)
+                })
+            } else {
+                let mut dict_data = Vec::new();
+                let mut dict_offsets = Vec::new();
+                wd.materialize_dict(&mut dict_data, &mut dict_offsets);
+                (dict_data.len() <= MAX_BUFFER_LEN).then(|| {
+                    let (dict_views, has_outlined) = build_dict_views(
+                        &dict_data,
+                        wd.dictionary_count() as usize,
+                        dict_offsets.windows(2).map(|w| (w[0], w[1])),
+                    );
+                    let buffer = has_outlined.then(|| ByteBuffer::from(dict_data));
+                    (u128_vec_to_views(dict_views), buffer)
+                })
+            };
+
+            if let Some((dict_views, buffer)) = dict {
+                let mut ids = vec![0u32; array.len()];
+                wd.unpack_ids_range(range, &mut ids)
+                    .map_err(|e| vortex_err!("FRSE whole-dict id unpack failed: {e}"))?;
+                builder.append_views_gathered(buffer, dict_views.as_slice(), &validity, |row| {
+                    ids[row] as usize
+                });
+                return Ok(());
+            }
+        }
+
+        if (page.total_raw_bytes() as usize) <= MAX_BUFFER_LEN {
+            return builder.append_views_built_at(&validity, |start_index| {
+                let mut out_bytes = Vec::new();
+                let mut views = Vec::new();
+                let has_outlined = page
+                    .decode()
+                    .range_views(range, start_index, &mut out_bytes, &mut views)
+                    .map_err(|e| vortex_err!("FRSE view decode failed: {e}"))?;
+                let buffers = if has_outlined {
+                    vec![ByteBuffer::from(out_bytes)]
+                } else {
+                    Vec::new()
+                };
+                Ok((buffers, u128_vec_to_views(views)))
+            });
+        }
+
         let (data, offsets) = decode_frse_slice(array)?;
         builder.append_buffer_with_offsets(ByteBuffer::from(data), &offsets, &validity);
         Ok(())

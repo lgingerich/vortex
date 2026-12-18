@@ -4451,6 +4451,7 @@ checksum = "9e2488a10218a17366ce6bd38b6d081b4387a9548d350029db9feddc9bb44d6d"
 [[package]]
 name = "frse"
 version = "0.1.0"
+source = "git+https://github.com/lgingerich/frse.git?branch=main#b4d2b30db8a98949ad45c7b254083a7048e13ef9"
 dependencies = [
  "crc32c",
  "fearless_simd",
